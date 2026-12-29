@@ -525,6 +525,33 @@ function generateCutoutGcode(plan: CoordinatePlan, cfg: JobConfig): string {
       emitSeg(xd, yBottom + 4, xd, yTop - 4, z, [[xd, yMid]], "VDiv");
       body.push(`G0 Z${cfg.machine.safe_z_mm.toFixed(3)}`);
     }
+
+    // Also cut out EVERY free Board Clone (Copy & Paste Board!) with holding tabs!
+    const clones = cfg.staging.copper_edits?.board_clones || [];
+    const toolRad = cfg.cutout.tool_diameter_mm / 2;
+    const origW = plan.work_bbox[2] - plan.work_bbox[0];
+    const origH = plan.work_bbox[3] - plan.work_bbox[1];
+    const bcx = (plan.work_bbox[0] + plan.work_bbox[2]) / 2;
+    const bcy = (plan.work_bbox[1] + plan.work_bbox[3]) / 2;
+    clones.forEach((bc, ci) => {
+      const rot90 = Math.abs((((bc.rotation_deg || 0) % 180) + 180) % 180 - 90) < 1;
+      const cw = rot90 ? origH : origW;
+      const ch = rot90 ? origW : origH;
+      const cx = bcx + bc.offset_x_mm;
+      const cy = bcy + bc.offset_y_mm;
+      const clL = cx - cw / 2 - toolRad;
+      const clR = cx + cw / 2 + toolRad;
+      const clB = cy - ch / 2 - toolRad;
+      const clT = cy + ch / 2 + toolRad;
+      body.push(`(Block-name: Clone_${ci + 1}_Cutout_Pass_${p})`);
+      body.push(`G0 X${clR.toFixed(4)} Y${clB.toFixed(4)}`);
+      body.push(`G1 Z${z.toFixed(4)} F${fz.toFixed(1)}`);
+      emitSeg(clR, clB, clL, clB, z, [[cx, clB]], `Clone${ci + 1}_Bottom`);
+      emitSeg(clL, clB, clL, clT, z, [[clL, cy]], `Clone${ci + 1}_Left`);
+      emitSeg(clL, clT, clR, clT, z, [[cx, clT]], `Clone${ci + 1}_Top`);
+      emitSeg(clR, clT, clR, clB, z, [[clR, cy]], `Clone${ci + 1}_Right`);
+      body.push(`G0 Z${cfg.machine.safe_z_mm.toFixed(3)}`);
+    });
   }
 
   return wrapProgram(
@@ -1276,6 +1303,27 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
   if (wx0 < sxMin - 0.5 || wx1 > sxMax + 0.5 || wy0 < syMin - 0.5 || wy1 > syMax + 0.5) {
     issues.push({ severity: "error", code: "OUT_OF_BOUNDS", message: "Board/Panel exceeds stock dimensions!" });
   }
+  // Check every pasted Board Clone against stock bounds & fixing screws!
+  const bClones = copperEdits.board_clones || [];
+  bClones.forEach((bc, ci) => {
+    const rot90 = Math.abs((((bc.rotation_deg || 0) % 180) + 180) % 180 - 90) < 1;
+    const cw = rot90 ? wy1 - wy0 : wx1 - wx0;
+    const ch = rot90 ? wx1 - wx0 : wy1 - wy0;
+    const cx = boardCenterX + bc.offset_x_mm;
+    const cy = boardCenterY + bc.offset_y_mm;
+    const c0x = cx - cw / 2, c1x = cx + cw / 2, c0y = cy - ch / 2, c1y = cy + ch / 2;
+    if (c0x < sxMin - 0.5 || c1x > sxMax + 0.5 || c0y < syMin - 0.5 || c1y > syMax + 0.5) {
+      issues.push({ severity: "error", code: "CLONE_OUT_OF_BOUNDS", message: `Board Clone #${ci + 1} extends outside the copper stock bed!` });
+    }
+    for (const [sName, sp] of [["East", plan.screw_east], ["West", plan.screw_west]] as const) {
+      const dx = Math.max(c0x - sp[0], 0, sp[0] - c1x);
+      const dy = Math.max(c0y - sp[1], 0, sp[1] - c1y);
+      const dist = Math.hypot(dx, dy);
+      if (dist < cfg.machine.screw_safe_clearance_mm) {
+        issues.push({ severity: "error", code: "CLONE_SCREW_COLLISION", message: `Board Clone #${ci + 1} is within ${dist.toFixed(1)}mm of ${sName} Screw!` });
+      }
+    }
+  });
 
   const clearanceProblems = detectClearanceProblems(layer1.padOverlays, effDia, "B.Cu");
   if (clearanceProblems.length > 0) {
