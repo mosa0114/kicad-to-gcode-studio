@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+frontend/node_modules/
+frontend/dist/
+test_walkie_talkie_e2e_out/
+*.egg-info/
+.DS_Store

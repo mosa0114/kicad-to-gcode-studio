@@ -1,0 +1,17 @@
+{
+  "name": "KiCad-to-GCode Studio (K2G + bCNC)",
+  "image": "mcr.microsoft.com/devcontainers/python:3.11",
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "22"
+    }
+  },
+  "postCreateCommand": "pip install -e '.[dev]' && cd frontend && npm ci && npm run build",
+  "forwardPorts": [8765],
+  "portsAttributes": {
+    "8765": {
+      "label": "K2G Studio Server",
+      "onAutoForward": "openBrowser"
+    }
+  }
+}
