@@ -263,7 +263,7 @@ export const Pcb3DViewer: React.FC<Pcb3DViewerProps> = ({
         dir="ltr"
         style={{
           position: "absolute",
-          bottom: 16,
+          top: 14,
           left: 14,
           display: "flex",
           gap: 5,

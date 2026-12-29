@@ -774,7 +774,7 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
         dir="ltr"
         style={{
           position: "absolute",
-          bottom: 16,
+          top: 14,
           left: 14,
           background: "rgba(20, 22, 26, 0.92)",
           backdropFilter: "blur(8px)",

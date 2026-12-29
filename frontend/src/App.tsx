@@ -597,7 +597,7 @@ export default function App() {
       </header>
 
       {/* Main Spatial Studio: Collapsible Sidebar + Full-Bleed Canvas */}
-      <div className={`workspace-spatial ${!sidebarOpen ? "sidebar-collapsed" : ""}`}>
+      <div className={`workspace-spatial ${!sidebarOpen || !config ? "sidebar-collapsed" : ""}`}>
         {/* Clean Contextual Inspector Sidebar */}
         <aside className="panel-col">
           <div className="panel-body">
