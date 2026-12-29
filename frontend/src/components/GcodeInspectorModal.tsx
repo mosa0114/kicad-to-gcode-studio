@@ -53,27 +53,15 @@ export const GcodeInspectorModal: React.FC<GcodeInspectorModalProps> = ({
   };
 
   return (
-    <div
-      style={{
-        position: "fixed",
-        inset: 0,
-        background: "rgba(2, 6, 23, 0.82)",
-        zIndex: 100,
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        padding: 20,
-      }}
-      onClick={onClose}
-    >
+    <div className="modal-backdrop" onClick={onClose}>
       <div
         className="card"
-        style={{ width: "min(960px, 95vw)", height: "min(760px, 90vh)", display: "flex", flexDirection: "column", gap: 10, background: "#0f172a" }}
+        style={{ width: "min(960px, 95vw)", height: "min(760px, 90vh)", display: "flex", flexDirection: "column", gap: 10, background: "var(--bg-surface)" }}
         onClick={(e) => e.stopPropagation()}
       >
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
           <div>
-            <div dir="ltr" style={{ fontFamily: "monospace", fontWeight: 800, fontSize: 14, color: "#38bdf8" }}>{fileName}</div>
+            <div dir="ltr" style={{ fontFamily: "var(--font-mono)", fontWeight: 600, fontSize: 14, color: "var(--accent)" }}>{fileName}</div>
             <div style={{ fontSize: 11, color: "#94a3b8", display: "flex", gap: 12, marginTop: 3 }} dir="ltr">
               <span>Lines: {stats.lines}</span>
               <span>Cut: {stats.cut_mm} mm</span>
@@ -118,14 +106,14 @@ export const GcodeInspectorModal: React.FC<GcodeInspectorModalProps> = ({
           onChange={(e) => setContent(e.target.value)}
           style={{
             flex: 1,
-            background: "#020617",
-            color: "#e2e8f0",
-            border: "1px solid #334155",
+            background: "var(--bg-input)",
+            color: "var(--text-primary)",
+            border: "1px solid var(--border-subtle)",
             borderRadius: 8,
             padding: 12,
-            fontFamily: "Consolas, monospace",
+            fontFamily: "var(--font-mono)",
             fontSize: 12,
-            lineHeight: 1.5,
+            lineHeight: 1.55,
             resize: "none",
           }}
         />

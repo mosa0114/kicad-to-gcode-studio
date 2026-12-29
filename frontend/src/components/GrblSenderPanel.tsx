@@ -160,11 +160,12 @@ export const GrblSenderPanel: React.FC<GrblSenderPanelProps> = ({
         <div
           dir="ltr"
           style={{
-            background: "#020617",
-            border: "1px solid #1e293b",
+            background: "var(--bg-input)",
+            border: "1px solid var(--border-subtle)",
             borderRadius: 8,
-            padding: 8,
-            fontFamily: "Consolas, monospace",
+            padding: 10,
+            fontFamily: "var(--font-mono)",
+            fontVariantNumeric: "tabular-nums",
             marginBottom: 8,
           }}
         >
@@ -318,15 +319,15 @@ export const GrblSenderPanel: React.FC<GrblSenderPanelProps> = ({
         <div
           dir="ltr"
           style={{
-            background: "#020617",
-            border: "1px solid #1e293b",
-            borderRadius: 6,
-            padding: 6,
-            height: 115,
+            background: "var(--bg-input)",
+            border: "1px solid var(--border-subtle)",
+            borderRadius: 8,
+            padding: 8,
+            height: 120,
             overflowY: "auto",
-            fontFamily: "Consolas, monospace",
-            fontSize: 10.5,
-            marginBottom: 6,
+            fontFamily: "var(--font-mono)",
+            fontSize: 11,
+            marginBottom: 8,
             textAlign: "left",
           }}
         >

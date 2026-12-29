@@ -148,7 +148,7 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.direction = "ltr";
 
-    ctx.fillStyle = "#060b16";
+    ctx.fillStyle = "#0d0e11";
     ctx.fillRect(0, 0, size.w, size.h);
 
     const { stock_width_mm: sw, stock_height_mm: sh, origin } = config.machine;
@@ -157,8 +157,8 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
     const [bx1, by0] = cncToScreen(sxMax, syMax, vp);
 
     // 1. FR4 Copper Stock
-    ctx.fillStyle = showCopperView ? "#14261c" : "#2b1912";
-    ctx.strokeStyle = "#b45309";
+    ctx.fillStyle = showCopperView ? "#122119" : "#1c1510";
+    ctx.strokeStyle = "rgba(224, 142, 54, 0.5)";
     ctx.lineWidth = 1.5;
     ctx.fillRect(bx0, by0, bx1 - bx0, by1 - by0);
     ctx.strokeRect(bx0, by0, bx1 - bx0, by1 - by0);
@@ -774,17 +774,20 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
         dir="ltr"
         style={{
           position: "absolute",
-          bottom: 10,
-          left: 12,
-          background: "rgba(15,23,42,0.9)",
-          border: "1px solid #334155",
-          borderRadius: 8,
-          padding: "4px 10px",
-          fontSize: 11,
-          fontFamily: "monospace",
+          bottom: 16,
+          left: 14,
+          background: "rgba(20, 22, 26, 0.92)",
+          backdropFilter: "blur(8px)",
+          border: "1px solid rgba(255, 255, 255, 0.08)",
+          borderRadius: 9,
+          padding: "5px 10px",
+          fontSize: 11.5,
+          fontFamily: "var(--font-mono)",
+          color: "#9aa2b1",
           display: "flex",
-          gap: 10,
+          gap: 8,
           alignItems: "center",
+          zIndex: 14,
         }}
       >
         <span>

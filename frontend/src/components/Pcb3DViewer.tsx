@@ -66,10 +66,10 @@ export const Pcb3DViewer: React.FC<Pcb3DViewerProps> = ({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.direction = "ltr";
 
-    // Rich dark workshop gradient backdrop
-    const bg = ctx.createRadialGradient(size.w * 0.5, size.h * 0.45, 40, size.w * 0.5, size.h * 0.5, size.w * 0.7);
-    bg.addColorStop(0, "#101b33");
-    bg.addColorStop(1, "#040814");
+    // Quiet Precision Graphite studio backdrop
+    const bg = ctx.createRadialGradient(size.w * 0.5, size.h * 0.45, 40, size.w * 0.5, size.h * 0.5, size.w * 0.72);
+    bg.addColorStop(0, "#171a20");
+    bg.addColorStop(1, "#0d0e11");
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, size.w, size.h);
 
@@ -263,16 +263,18 @@ export const Pcb3DViewer: React.FC<Pcb3DViewerProps> = ({
         dir="ltr"
         style={{
           position: "absolute",
-          bottom: 12,
-          left: 12,
+          bottom: 16,
+          left: 14,
           display: "flex",
-          gap: 6,
-          background: "rgba(15,23,42,0.92)",
-          border: "1px solid #334155",
-          borderRadius: 8,
+          gap: 5,
+          background: "rgba(20, 22, 26, 0.92)",
+          backdropFilter: "blur(8px)",
+          border: "1px solid rgba(255, 255, 255, 0.08)",
+          borderRadius: 9,
           padding: "5px 10px",
-          fontSize: 11,
+          fontSize: 11.5,
           alignItems: "center",
+          zIndex: 14,
         }}
       >
         <span style={{ color: "#94a3b8" }}>3D Orbit: Drag | Scroll Zoom</span>

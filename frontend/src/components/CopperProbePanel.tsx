@@ -208,8 +208,8 @@ export const CopperProbePanel: React.FC<CopperProbePanelProps> = ({
       <div
         className="card"
         style={{
-          borderColor: grblStatus.probeTriggered ? "#22c55e" : "#1e293b",
-          background: grblStatus.probeTriggered ? "#052e16" : "#111827",
+          borderColor: grblStatus.probeTriggered ? "var(--ok-border)" : "var(--border-subtle)",
+          background: grblStatus.probeTriggered ? "rgba(52, 211, 153, 0.08)" : "var(--bg-elevated)",
         }}
       >
         <div className="card-title">
@@ -321,7 +321,7 @@ export const CopperProbePanel: React.FC<CopperProbePanelProps> = ({
           </button>
         </div>
         {measuredAngle !== null && (
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11, color: "#7dd3fc", background: "#0b1325", padding: "6px 8px", borderRadius: 6 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, color: "var(--text-primary)", background: "var(--bg-input)", padding: "8px 10px", borderRadius: 8 }}>
             <span dir="ltr">Angle: <b>{measuredAngle.toFixed(3)}°</b></span>
             <button
               className="btn btn-primary btn-sm"
