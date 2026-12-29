@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { X, Download, Save, CheckCircle2, AlertTriangle } from "lucide-react";
 import { estimateGcodeStats, formatDuration } from "../engine/camMath";
 
@@ -17,6 +17,14 @@ export const GcodeInspectorModal: React.FC<GcodeInspectorModalProps> = ({
 }) => {
   const [content, setContent] = useState(initialContent);
   const [savedNotice, setSavedNotice] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
 
   const stats = useMemo(() => estimateGcodeStats(content), [content]);
 
@@ -93,7 +101,7 @@ export const GcodeInspectorModal: React.FC<GcodeInspectorModalProps> = ({
             <button className="btn btn-success btn-sm" onClick={handleDownload}>
               <Download size={13} /> تنزيل هذا الملف
             </button>
-            <button className="btn btn-sm" onClick={onClose}><X size={14} /></button>
+            <button className="btn btn-sm" onClick={onClose} aria-label="إغلاق" title="إغلاق (Esc)"><X size={14} /></button>
           </div>
         </div>
 

@@ -114,22 +114,22 @@ class PlacementConfig(BaseModel):
 class BlockTransform(BaseModel):
     dx: float = 0.0
     dy: float = 0.0
-    rot_deg: float = 0.0
+    rotate_deg: float = 0.0
     inverted: bool = False
+    deleted: bool = False
 
 
 class CustomDrill(BaseModel):
     id: str
-    x_mm: float
-    y_mm: float
-    diameter_mm: float = 1.0
-    ref: str = "CUSTOM"
+    x: float
+    y: float
+    drill_mm: float = 1.0
 
 
 class DrillEdits(BaseModel):
-    deleted_keys: list[str] = Field(default_factory=list)
-    override_diameters: dict[str, float] = Field(default_factory=dict)
-    custom_drills: list[CustomDrill] = Field(default_factory=list)
+    deleted_indices: list[int] = Field(default_factory=list)
+    added_drills: list[CustomDrill] = Field(default_factory=list)
+    diameter_overrides: dict[int, float] = Field(default_factory=dict)
 
 
 class StageConfig(BaseModel):

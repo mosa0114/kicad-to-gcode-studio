@@ -1033,7 +1033,7 @@ export default function App() {
           )}
 
           {toast && (
-            <div style={{ position: "absolute", top: 56, right: 16, background: "#0284c7", color: "#fff", padding: "8px 14px", borderRadius: 8, fontSize: 12, fontWeight: 700, boxShadow: "0 6px 20px rgba(0,0,0,0.4)" }}>
+            <div style={{ position: "absolute", bottom: 48, right: 16, background: "#0284c7", color: "#fff", padding: "8px 14px", borderRadius: 8, fontSize: 12, fontWeight: 700, boxShadow: "0 6px 20px rgba(0,0,0,0.4)", zIndex: 20 }}>
               {toast}
             </div>
           )}

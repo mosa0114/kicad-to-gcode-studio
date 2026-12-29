@@ -648,7 +648,7 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
         <span>
           {cursorCnc ? `X: ${cursorCnc[0].toFixed(2)} mm | Y: ${cursorCnc[1].toFixed(2)} mm` : "Shift+Drag Pan | Scroll Zoom"}
         </span>
-        {mode === "ruler" && rulerPts[0] && (
+        {rulerPts[0] && (
           <button className="btn btn-sm" style={{ padding: "1px 6px" }} onClick={() => setRulerPts([null, null])}>
             Clear Ruler
           </button>
