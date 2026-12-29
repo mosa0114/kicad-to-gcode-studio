@@ -22,7 +22,7 @@ interface GrblSenderPanelProps {
   heightmap: HeightMapGrid | null;
   generatedFiles: string[];
   onChangeConfig: (next: JobConfig, autoRegen?: boolean) => void;
-  onSetHeightmap: (grid: HeightMapGrid | null) => void;
+  onSetHeightmap: (grid: HeightMapGrid | null, nextConfig?: JobConfig) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -125,9 +125,9 @@ export const GrblSenderPanel: React.FC<GrblSenderPanelProps> = ({
           <span>اتصال USB المباشر (GRBL 1.1)</span>
           <span className={`badge ${grblState.connected ? "badge-ok" : "badge-err"}`}>{grblState.state}</span>
         </div>
-        <div className="field-row">
-          <select value={selectedPort} onChange={(e) => setSelectedPort(e.target.value)}>
-            <option value="">-- اختر COM --</option>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 6 }}>
+          <select dir="ltr" value={selectedPort} onChange={(e) => setSelectedPort(e.target.value)}>
+            <option value="">-- Select Port --</option>
             {ports.map((p) => (
               <option key={p.port} value={p.port}>{p.port} ({p.description})</option>
             ))}
@@ -136,7 +136,7 @@ export const GrblSenderPanel: React.FC<GrblSenderPanelProps> = ({
             <Usb size={13} /> {grblState.connected ? "فصل" : "اتصال"}
           </button>
         </div>
-        <div style={{ fontFamily: "monospace", fontSize: 11, color: "#94a3b8", marginTop: 4 }}>
+        <div dir="ltr" style={{ fontFamily: "monospace", fontSize: 11, color: "#94a3b8", marginTop: 4 }}>
           WPos: X={Number(grblState.wpos?.[0] ?? 0).toFixed(2)} Y={Number(grblState.wpos?.[1] ?? 0).toFixed(2)} Z={Number(grblState.wpos?.[2] ?? 0).toFixed(2)}
         </div>
       </div>
@@ -151,14 +151,14 @@ export const GrblSenderPanel: React.FC<GrblSenderPanelProps> = ({
             <Gamepad2 size={13} /> {gamepadActive ? "الجوستك شغال" : "تفعيل الجوستك"}
           </button>
         </div>
-        <div style={{ display: "flex", gap: 4, marginBottom: 8 }}>
+        <div dir="ltr" style={{ display: "flex", gap: 4, marginBottom: 8 }}>
           {[0.1, 0.5, 1, 5, 10].map((s) => (
             <button key={s} className={`btn btn-sm ${stepMm === s ? "btn-active" : ""}`} style={{ flex: 1 }} onClick={() => setStepMm(s)}>
               {s}mm
             </button>
           ))}
         </div>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 5 }}>
+        <div dir="ltr" style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 5 }}>
           <button className="btn btn-sm" onClick={() => jogGrbl(0, 0, stepMm)}>Z+</button>
           <button className="btn btn-primary btn-sm" onClick={() => jogGrbl(0, stepMm, 0)}>Y+</button>
           <button className="btn btn-warn btn-sm" onClick={() => jogGrbl(0, 0, -stepMm)}>Z-</button>
@@ -267,8 +267,8 @@ export const GrblSenderPanel: React.FC<GrblSenderPanelProps> = ({
                 if (!f) return;
                 try {
                   const grid = parseBcncProbeText(await f.text());
-                  onSetHeightmap(grid);
-                  onChangeConfig({ ...config, autolevel: { ...config.autolevel, enabled: true } }, true);
+                  const nextCfg = { ...config, autolevel: { ...config.autolevel, enabled: true } };
+                  onSetHeightmap(grid, nextCfg);
                   onNotify(`تم تحميل خريطة السطح (${grid.x_coords.length}×${grid.y_coords.length}) وتفعيل تعويض Z!`);
                 } catch (err: any) {
                   onNotify(err.message);
@@ -282,8 +282,8 @@ export const GrblSenderPanel: React.FC<GrblSenderPanelProps> = ({
               onClick={() => {
                 if (!plan) return;
                 const sample = generateSampleHeightMap(plan.work_bbox, config.autolevel.grid_nx, config.autolevel.grid_ny);
-                onSetHeightmap(sample);
-                onChangeConfig({ ...config, autolevel: { ...config.autolevel, enabled: true } }, true);
+                const nextCfg = { ...config, autolevel: { ...config.autolevel, enabled: true } };
+                onSetHeightmap(sample, nextCfg);
                 onNotify("تم توليد خريطة ارتفاع تجريبية وتفعيل Heatmap + تعويض Z!");
               }}
             >
@@ -293,7 +293,12 @@ export const GrblSenderPanel: React.FC<GrblSenderPanelProps> = ({
           {heightmap && (
             <div style={{ fontSize: 11, color: "#4ade80", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <span>✓ خريطة نشطة ({heightmap.x_coords.length}×{heightmap.y_coords.length})</span>
-              <button className="btn btn-sm" onClick={() => onSetHeightmap(null)}>مسح</button>
+              <button
+                className="btn btn-sm"
+                onClick={() => onSetHeightmap(null, { ...config, autolevel: { ...config.autolevel, enabled: false } })}
+              >
+                مسح
+              </button>
             </div>
           )}
         </div>

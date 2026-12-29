@@ -98,11 +98,13 @@ export default function App() {
     }
   };
 
-  const handleSetHeightmap = async (grid: HeightMapGrid | null) => {
+  const handleSetHeightmap = async (grid: HeightMapGrid | null, nextConfig?: JobConfig) => {
     setHeightmap(grid);
+    const activeCfg = nextConfig ?? config;
+    if (nextConfig) setConfig(nextConfig);
     if (projectId) {
       await setProjectHeightmap(projectId, grid);
-      if (config) await runGenerate(projectId, config);
+      if (activeCfg) await runGenerate(projectId, activeCfg);
     }
   };
 
@@ -137,6 +139,8 @@ export default function App() {
       setConfig(up.config);
       setSelectedBlockIds([]);
       setScrubIndex(null);
+      setHeightmap(null);
+      setInspectFile(null);
       await runGenerate(up.project_id, up.config);
       notify(`تم تحميل وتوليد ${file.name} بنجاح!`);
     } catch (e: any) {
@@ -353,16 +357,16 @@ export default function App() {
                     <div className="card">
                       <div className="card-title">
                         <span>إزاحة دقيقة فورية (ΔX / ΔY Live Nudge)</span>
-                        <span style={{ fontFamily: "monospace" }}>({config.offsets.global_shift_x_mm}, {config.offsets.global_shift_y_mm})</span>
+                        <span dir="ltr" style={{ fontFamily: "monospace" }}>({config.offsets.global_shift_x_mm}, {config.offsets.global_shift_y_mm})</span>
                       </div>
-                      <div style={{ display: "flex", gap: 4, marginBottom: 6 }}>
+                      <div dir="ltr" style={{ display: "flex", gap: 4, marginBottom: 6 }}>
                         {[-3, -1, -0.5, 0.5, 1, 3].map((d) => (
                           <button key={d} className="btn btn-sm" style={{ flex: 1 }} onClick={() => nudgeOffset(d, 0)}>
                             X{d > 0 ? `+${d}` : d}
                           </button>
                         ))}
                       </div>
-                      <div style={{ display: "flex", gap: 4, marginBottom: 8 }}>
+                      <div dir="ltr" style={{ display: "flex", gap: 4, marginBottom: 8 }}>
                         {[-1, -0.5, 0.5, 1].map((d) => (
                           <button key={d} className="btn btn-sm" style={{ flex: 1 }} onClick={() => nudgeOffset(0, d)}>
                             Y{d > 0 ? `+${d}` : d}
@@ -371,9 +375,9 @@ export default function App() {
                       </div>
                       <div className="card-title" style={{ marginTop: 6 }}>
                         <span>إزاحة الوجه الثاني فقط بعد القلب (Face 2)</span>
-                        <span style={{ fontFamily: "monospace" }}>({config.offsets.face2_shift_x_mm}, {config.offsets.face2_shift_y_mm})</span>
+                        <span dir="ltr" style={{ fontFamily: "monospace" }}>({config.offsets.face2_shift_x_mm}, {config.offsets.face2_shift_y_mm})</span>
                       </div>
-                      <div style={{ display: "flex", gap: 4 }}>
+                      <div dir="ltr" style={{ display: "flex", gap: 4 }}>
                         {[-1, -0.2, 0.2, 1].map((d) => (
                           <button key={d} className="btn btn-sm" style={{ flex: 1 }} onClick={() => nudgeOffset(d, 0, true)}>
                             F2 X{d > 0 ? `+${d}` : d}
@@ -403,31 +407,40 @@ export default function App() {
                         يعوض أي ميلان زاوي أو انحراف بعد قلب اللوحة أفقياً بدقة ميكرونية.
                       </p>
                       {config.orient.enabled && config.orient.points.map((pt, idx) => (
-                        <div key={idx} className="field-row">
-                          <label className="field">نقطة {idx + 1} الفعلية X
-                            <input
-                              type="number"
-                              step="0.1"
-                              value={pt.actual_x}
-                              onChange={(e) => {
+                        <div key={idx} style={{ background: "#0b1325", padding: 6, borderRadius: 6, marginBottom: 6 }}>
+                          <div style={{ fontSize: 10, color: "#7dd3fc", marginBottom: 4 }}>نقطة مرجعية #{idx + 1} (المتوقع → الفعلي)</div>
+                          <div className="field-row">
+                            <label className="field">Expected X
+                              <input type="number" step="0.1" value={pt.expected_x} onChange={(e) => {
+                                const pts = [...config.orient.points];
+                                pts[idx] = { ...pt, expected_x: Number(e.target.value) };
+                                updateConfig({ ...config, orient: { ...config.orient, points: pts } });
+                              }} />
+                            </label>
+                            <label className="field">Expected Y
+                              <input type="number" step="0.1" value={pt.expected_y} onChange={(e) => {
+                                const pts = [...config.orient.points];
+                                pts[idx] = { ...pt, expected_y: Number(e.target.value) };
+                                updateConfig({ ...config, orient: { ...config.orient, points: pts } });
+                              }} />
+                            </label>
+                          </div>
+                          <div className="field-row">
+                            <label className="field">Actual X
+                              <input type="number" step="0.1" value={pt.actual_x} onChange={(e) => {
                                 const pts = [...config.orient.points];
                                 pts[idx] = { ...pt, actual_x: Number(e.target.value) };
                                 updateConfig({ ...config, orient: { ...config.orient, points: pts } });
-                              }}
-                            />
-                          </label>
-                          <label className="field">نقطة {idx + 1} الفعلية Y
-                            <input
-                              type="number"
-                              step="0.1"
-                              value={pt.actual_y}
-                              onChange={(e) => {
+                              }} />
+                            </label>
+                            <label className="field">Actual Y
+                              <input type="number" step="0.1" value={pt.actual_y} onChange={(e) => {
                                 const pts = [...config.orient.points];
                                 pts[idx] = { ...pt, actual_y: Number(e.target.value) };
                                 updateConfig({ ...config, orient: { ...config.orient, points: pts } });
-                              }}
-                            />
-                          </label>
+                              }} />
+                            </label>
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -750,10 +763,10 @@ export default function App() {
               }}
             />
 
-            <button className={`btn btn-sm ${activeFace === "face1" ? "btn-active" : ""}`} onClick={() => setActiveFace("face1")}>
+            <button className={`btn btn-sm ${activeFace === "face1" ? "btn-active" : ""}`} onClick={() => { setActiveFace("face1"); setScrubIndex(null); }}>
               Face 1 (سفلي)
             </button>
-            <button className={`btn btn-sm ${activeFace === "face2" ? "btn-active" : ""}`} onClick={() => setActiveFace("face2")}>
+            <button className={`btn btn-sm ${activeFace === "face2" ? "btn-active" : ""}`} onClick={() => { setActiveFace("face2"); setScrubIndex(null); }}>
               Face 2 (علوي مقلوب)
             </button>
             <button className={`btn btn-sm ${showDrills ? "btn-active" : ""}`} onClick={() => setShowDrills((v) => !v)}>
@@ -901,7 +914,7 @@ export default function App() {
             <div className="card" style={{ borderColor: "#991b1b" }}>
               <div className="card-title" style={{ color: "#f87171" }}><span>تنبيهات فحص الأمان</span></div>
               {result.preflight.issues.map((iss, i) => (
-                <div key={i} style={{ fontSize: 11, color: "#fca5a5", marginBottom: 4 }}>
+                <div key={i} dir="ltr" style={{ fontSize: 11, color: "#fca5a5", marginBottom: 4, textAlign: "left" }}>
                   • [{iss.code}] {iss.message}
                 </div>
               ))}

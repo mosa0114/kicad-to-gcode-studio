@@ -78,6 +78,7 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
     canvas.width = size.w * dpr;
     canvas.height = size.h * dpr;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.direction = "ltr";
 
     // Background
     ctx.fillStyle = "#060b16";
