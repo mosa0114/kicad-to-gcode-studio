@@ -35,7 +35,7 @@ class KicadCliRunner:
         if check_zones:
             cmd.append("--check-zones")
         cmd.append(str(pcb_path))
-        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True)
 
         stem = pcb_path.stem
         return {
@@ -51,7 +51,7 @@ class KicadCliRunner:
             "--output", str(out_dir) + "/",
             str(pcb_path),
         ]
-        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True)
         stem = pcb_path.stem
         pth = out_dir / f"{stem}-PTH.drl"
         plain = out_dir / f"{stem}.drl"
@@ -66,7 +66,7 @@ class KicadCliRunner:
             "--output", str(out_json),
             str(pcb_path),
         ]
-        subprocess.run(cmd, check=False, capture_output=True, text=True)
+        subprocess.run(cmd, check=False, stdin=subprocess.DEVNULL, capture_output=True, text=True)
         if out_json.exists():
             return json.loads(out_json.read_text(encoding="utf-8", errors="ignore"))
         return {"violations": [], "unconnected_items": []}

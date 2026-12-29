@@ -49,6 +49,14 @@ export interface PanelConfig {
   gap_mm: number;
 }
 
+export interface NccClearingConfig {
+  enabled: boolean;
+  tool_diameter_mm: number;
+  overlap_pct: number;
+  angle_deg: number;
+  clearance_margin_mm: number;
+}
+
 export interface MillingConfig {
   mode: "isolation" | "voronoi";
   vbit_tip_mm: number;
@@ -65,6 +73,7 @@ export interface MillingConfig {
   drill_depth_mm: number;
   drill_feed_mm_min: number;
   optimize_tsp: boolean;
+  ncc_clearing?: NccClearingConfig;
 }
 
 export interface CustomTab {
@@ -154,6 +163,34 @@ export interface DrillEdits {
   diameter_overrides: Record<number, number>;
 }
 
+export interface CustomCopperTrack {
+  id: string;
+  face: "face1" | "face2";
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  width_mm: number;
+  net: string;
+}
+
+export interface ScissorsCut {
+  id: string;
+  face: "face1" | "face2";
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  gap_mm: number;
+}
+
+export interface CopperEdits {
+  added_tracks: CustomCopperTrack[];
+  deleted_track_indices: number[];
+  widened_tracks: Record<number, number>; // track index -> extra width in mm
+  scissors_cuts: ScissorsCut[];
+}
+
 export interface StageConfig {
   generate_stage0_test_hole: boolean;
   test_hole_xy: [number, number] | null;
@@ -164,6 +201,7 @@ export interface StageConfig {
   block_transforms?: Record<number, BlockTransform>;
   block_order?: number[];
   drill_edits?: DrillEdits;
+  copper_edits?: CopperEdits;
 }
 
 export interface JobConfig {
@@ -260,12 +298,15 @@ export interface ClearanceProblem {
 }
 
 export interface CopperTrackOverlay {
+  index?: number;
   x1: number;
   y1: number;
   x2: number;
   y2: number;
   width: number;
   net: string;
+  deleted?: boolean;
+  custom?: boolean;
 }
 
 export interface PadOverlay {
@@ -298,6 +339,7 @@ export interface GenerateResponse {
     pad_overlays_face2?: PadOverlay[];
     copper_tracks_face1?: CopperTrackOverlay[];
     copper_tracks_face2?: CopperTrackOverlay[];
+    ncc_blocks_face1?: PreviewBlock[];
     clearance_problems?: ClearanceProblem[];
   };
 }

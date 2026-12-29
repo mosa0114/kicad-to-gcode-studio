@@ -1,9 +1,14 @@
-# KiCad-to-GCode Studio v4.0 All-in-One (bCNC + Candle + FlatCAM + Copper Probe Suite)
+# KiCad-to-GCode Studio v5.0 World-Class Edition (3D + Copper Editor + NCC Rub-Out + bCNC + Candle + Probe Suite)
 
 🚀 **شغّل البرنامج مباشرة من GitHub بدون أي تثبيت:**  
 👉 **https://mosa0114.github.io/kicad-to-gcode-studio/**
 
-برنامج متكامل مفتوح المصدر وبديل مباشر لكل من **Candle + bCNC + FlatCAM + pcb2gcode** في واجهة واحدة سهلة: يحوّل ملفات **KiCad (`.kicad_pcb`)** أو يفتح أي ملف **G-Code (`.nc / .gcode / .tap`)** مباشرة، مع نظام كامل لكشف مكان وزاوية وسطح اللوح النحاس عبر الـ **Probe Pin (`A5 / G38.2 / Pn:P`)** وتحكم USB مباشر بـ GRBL 1.1.
+برنامج مفتوح المصدر ومنافس عالمي متكامل يجمع قوة **FlatCAM Evo + CopperCAM + bCNC + Candle + gSender + OpenBuilds CONTROL** في واجهة واحدة ثنائية اللغة (**عربي / EN**) سهلة الاستخدام:
+- **تعديل النحاس مباشرة على اللوحة:** رسم مسارات نحاس جديدة (مثل إضافة خط `+3.3V`)، حذف أو تعريض المسارات القائمة، ومقص **قص المسارات (`Scissors Cut`)** مع تحديث العزل الهندسي فورياً!
+- **تنظيف النحاس الزائد (`NCC Copper Rub-Out Hatch`):** إزالة الجزر النحاسية الفارغة تلقائياً بمسارات تهشير (`0°/45°/90°`) وتوليد ملف `05_Copper_Clearing_NCC_RubOut.nc`.
+- **معاينة ثلاثية الأبعاد تفاعلية (`3D PCB & Toolpath Orbit Viewer`):** دوران 360° للوحة الـ FR4 بسمك 1.6mm مع المسارات النحاسية، الثقوب، خطوط العزل، ومسارات الرفع `G0`.
+- **نظام كشف النحاس الكامل بالـ Probe Pin (`A5 / G38.2 / Pn:P`):** فحص لمس النحاس الحي، `Z=0`، كشف الحواف والزاوية التلقائي (`Z→X→Y`)، كشف مركز الثقب، قياس زاوية ميلان اللوح، والمسح الحي لسطح النحاس (`Live Autolevel Scan`).
+- **التقرير الهندسي الشامل القابل للطباعة (`PCB_Workshop_Report.html`)** مدمج تلقائياً داخل كل حزمة `GCODE_READY.zip`.
 
 ---
 

@@ -27,6 +27,12 @@ import {
   FlipHorizontal2,
   Eye,
   AlertOctagon,
+  Box,
+  Scissors,
+  PenTool,
+  Eraser,
+  FileText,
+  Globe,
 } from "lucide-react";
 import type {
   BlockTransform,
@@ -57,6 +63,7 @@ import { webSerialGrbl, type GrblStatusSnapshot } from "./engine/webSerialGrbl";
 import { SAMPLE_KICAD_PCB } from "./engine/sampleBoard";
 import { calcMultiPassTrenchWidth, calcVbitEffectiveWidth, estimateGcodeStats, formatDuration } from "./engine/camMath";
 import { CamCanvas, type CanvasMode } from "./components/CamCanvas";
+import { Pcb3DViewer } from "./components/Pcb3DViewer";
 import { PreflightBanner } from "./components/PreflightBanner";
 import { GrblSenderPanel } from "./components/GrblSenderPanel";
 import { CopperProbePanel } from "./components/CopperProbePanel";
@@ -92,7 +99,13 @@ export default function App() {
   const [heightmap, setHeightmap] = useState<HeightMapGrid | null>(null);
   const [showHeatmap, setShowHeatmap] = useState(true);
   const [inspectFile, setInspectFile] = useState<{ name: string; content: string } | null>(null);
+  const [reportHtml, setReportHtml] = useState<string | null>(null);
   const [estTimeStr, setEstTimeStr] = useState<string>("");
+  const [view3D, setView3D] = useState(false);
+  const [lang, setLang] = useState<"ar" | "en">("ar");
+  const [drawTraceWidth, setDrawTraceWidth] = useState(1.0);
+  const [drawTraceNet, setDrawTraceNet] = useState("+3.3V");
+  const [scissorsGap, setScissorsGap] = useState(1.0);
 
   // Live GRBL 1.1 status, Copper Probe Pin & Live Milling Simulation
   const [grblStatus, setGrblStatus] = useState<GrblStatusSnapshot>({ ...webSerialGrbl.status });
@@ -137,9 +150,15 @@ export default function App() {
       const gen = await generateProject(pid, cfg);
       setResult(gen);
       setBoard(gen.board);
+      setEstTimeStr("");
       try {
-        const f1Txt = await readGeneratedFile(pid, "01_Face1_Bottom_Copper_Isolation.nc");
-        if (f1Txt) setEstTimeStr(formatDuration(estimateGcodeStats(f1Txt).estimated_seconds));
+        const primaryNc = gen.generated_files.includes("01_Face1_Bottom_Copper_Isolation.nc")
+          ? "01_Face1_Bottom_Copper_Isolation.nc"
+          : gen.generated_files.find((f) => f.endsWith(".nc"));
+        if (primaryNc) {
+          const f1Txt = await readGeneratedFile(pid, primaryNc);
+          if (f1Txt) setEstTimeStr(formatDuration(estimateGcodeStats(f1Txt).estimated_seconds));
+        }
       } catch {}
     } catch (e: any) {
       notify(`خطأ في التوليد: ${e.message}`);
@@ -317,7 +336,11 @@ export default function App() {
     if (!projectId) return;
     try {
       const content = await readGeneratedFile(projectId, fname);
-      setInspectFile({ name: fname, content });
+      if (fname.endsWith(".html")) {
+        setReportHtml(content);
+      } else {
+        setInspectFile({ name: fname, content });
+      }
     } catch (e: any) {
       notify(`تعذر فتح الملف: ${e.message}`);
     }
@@ -373,6 +396,8 @@ export default function App() {
   const clearanceProblems = result?.preview.clearance_problems || [];
   const pl = config?.placement || defaultPlacement();
   const drillEdits = config?.staging.drill_edits || { deleted_indices: [], added_drills: [], diameter_overrides: {} };
+  const copperEdits = config?.staging.copper_edits || { added_tracks: [], deleted_track_indices: [], widened_tracks: {}, scissors_cuts: [] };
+  const nccCfg = config?.milling.ncc_clearing || { enabled: false, tool_diameter_mm: 0.8, overlap_pct: 25, angle_deg: 45, clearance_margin_mm: 0.25 };
   const deletedBlockCount = Object.values(config?.staging.block_transforms || {}).filter((t) => t.deleted).length;
 
   // Live Milling Toolpath Simulation Animation Loop (Candle/bCNC style)
@@ -409,14 +434,32 @@ export default function App() {
   }, [simPlaying, activeBlocks]);
 
   return (
-    <div className="studio-shell">
+    <div className="studio-shell" dir={lang === "ar" ? "rtl" : "ltr"}>
       <header className="topbar">
         <div className="brand">
           <Cpu size={20} />
           <span>KiCad-to-GCode Studio</span>
           <span className="badge badge-info" style={{ fontSize: 10 }}>
-            {runtimeMode === "local_server" ? "v4.0 All-in-One (Local Pro)" : "v4.0 All-in-One (bCNC + Candle + Probe)"}
+            {runtimeMode === "local_server" ? "v5.0 World-Class (Local Pro)" : "v5.0 World-Class (3D + Copper Edit + NCC + bCNC)"}
           </span>
+          <button
+            className="btn btn-sm"
+            onClick={() => setLang((l) => (l === "ar" ? "en" : "ar"))}
+            title="Switch Language Arabic / English"
+            style={{ padding: "2px 7px", fontSize: 10 }}
+          >
+            <Globe size={11} /> {lang === "ar" ? "EN" : "عربي"}
+          </button>
+          {projectId && result?.generated_files.includes("PCB_Workshop_Report.html") && (
+            <button
+              className="btn btn-sm"
+              onClick={() => handleOpenInspector("PCB_Workshop_Report.html")}
+              title="فتح التقرير الهندسي ودليل التشغيل القابل للطباعة"
+              style={{ padding: "2px 8px", fontSize: 10 }}
+            >
+              <FileText size={11} /> {lang === "ar" ? "تقرير هندسي" : "Report"}
+            </button>
+          )}
           {grblStatus.connected && (
             <span
               className={`badge ${grblStatus.probeTriggered ? "badge-ok" : "badge-info"}`}
@@ -838,6 +881,80 @@ export default function App() {
                       </label>
                     </div>
 
+                    {/* NEW v5.0: FlatCAM NCC / CopperCAM Rub-Out Clearing */}
+                    <div className="card">
+                      <div className="card-title">
+                        <span>تنظيف النحاس الزائد (NCC Rub-Out Hatch)</span>
+                        <input
+                          type="checkbox"
+                          checked={nccCfg.enabled}
+                          onChange={(e) =>
+                            updateConfig(
+                              { ...config, milling: { ...config.milling, ncc_clearing: { ...nccCfg, enabled: e.target.checked } } },
+                              true
+                            )
+                          }
+                        />
+                      </div>
+                      <div className="field-row">
+                        <label className="field">قطر ريشة التنظيف (mm)
+                          <input
+                            type="number"
+                            step="0.1"
+                            min={0.2}
+                            max={3.0}
+                            value={nccCfg.tool_diameter_mm}
+                            onChange={(e) =>
+                              updateConfig({ ...config, milling: { ...config.milling, ncc_clearing: { ...nccCfg, tool_diameter_mm: Number(e.target.value) || 0.8 } } })
+                            }
+                          />
+                        </label>
+                        <label className="field">زاوية التهشير (°)
+                          <select
+                            value={nccCfg.angle_deg}
+                            onChange={(e) =>
+                              updateConfig({ ...config, milling: { ...config.milling, ncc_clearing: { ...nccCfg, angle_deg: Number(e.target.value) } } }, nccCfg.enabled)
+                            }
+                          >
+                            <option value={0}>0° أفقي</option>
+                            <option value={45}>45° قطري</option>
+                            <option value={90}>90° عمودي</option>
+                          </select>
+                        </label>
+                      </div>
+                      <div className="field-row">
+                        <label className="field">تداخل التنظيف %
+                          <input
+                            type="number"
+                            step="5"
+                            min={0}
+                            max={70}
+                            value={nccCfg.overlap_pct}
+                            onChange={(e) =>
+                              updateConfig({ ...config, milling: { ...config.milling, ncc_clearing: { ...nccCfg, overlap_pct: Number(e.target.value) || 25 } } })
+                            }
+                          />
+                        </label>
+                        <label className="field">هامش أمان المسارات (mm)
+                          <input
+                            type="number"
+                            step="0.05"
+                            min={0.1}
+                            max={2.0}
+                            value={nccCfg.clearance_margin_mm}
+                            onChange={(e) =>
+                              updateConfig({ ...config, milling: { ...config.milling, ncc_clearing: { ...nccCfg, clearance_margin_mm: Number(e.target.value) || 0.25 } } })
+                            }
+                          />
+                        </label>
+                      </div>
+                      {nccCfg.enabled && (
+                        <div style={{ fontSize: 11, color: "#e879f9" }}>
+                          ✓ تم توليد {(result?.preview.ncc_blocks_face1 ?? []).length} خط تنظيف في ملف <code>05_Copper_Clearing_NCC_RubOut.nc</code>
+                        </div>
+                      )}
+                    </div>
+
                     <div className="card">
                       <div className="card-title"><span>قص الإطار والجسور (Cutout & Tabs)</span></div>
                       <div className="field-row">
@@ -867,6 +984,61 @@ export default function App() {
 
                 {tab === "blocks" && (
                   <>
+                    {/* NEW v5.0: Direct Copper Trace & Scissors Cut Editor */}
+                    <div className="card">
+                      <div className="card-title">
+                        <span>تعديل النحاس وقص المسارات مباشرة (Copper Editor)</span>
+                      </div>
+                      <div className="field-row">
+                        <label className="field">عرض المسار الجديد (mm)
+                          <input type="number" step="0.1" min={0.3} max={5} value={drawTraceWidth} onChange={(e) => setDrawTraceWidth(Number(e.target.value) || 1.0)} />
+                        </label>
+                        <label className="field">اسم الشبكة (Net)
+                          <input type="text" dir="ltr" value={drawTraceNet} onChange={(e) => setDrawTraceNet(e.target.value)} />
+                        </label>
+                      </div>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5, marginBottom: 6 }}>
+                        <button
+                          className={`btn btn-sm ${canvasMode === "draw_trace" ? "btn-active" : ""}`}
+                          onClick={() => { setView3D(false); setCanvasMode(canvasMode === "draw_trace" ? "select_block" : "draw_trace"); }}
+                        >
+                          <PenTool size={12} /> رسم مسار نحاس
+                        </button>
+                        <button
+                          className={`btn btn-sm ${canvasMode === "edit_copper" ? "btn-active" : ""}`}
+                          onClick={() => { setView3D(false); setCanvasMode(canvasMode === "edit_copper" ? "select_block" : "edit_copper"); }}
+                        >
+                          <Eraser size={12} /> حذف/تعريض نحاس
+                        </button>
+                        <button
+                          className={`btn btn-sm ${canvasMode === "scissors_cut" ? "btn-danger" : ""}`}
+                          onClick={() => { setView3D(false); setCanvasMode(canvasMode === "scissors_cut" ? "select_block" : "scissors_cut"); }}
+                        >
+                          <Scissors size={12} /> مقص قص المسار
+                        </button>
+                        <label className="field" style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                          <span style={{ whiteSpace: "nowrap" }}>فتحة القص:</span>
+                          <input type="number" step="0.2" min={0.2} max={5} value={scissorsGap} onChange={(e) => setScissorsGap(Number(e.target.value) || 1.0)} />
+                        </label>
+                      </div>
+                      {(copperEdits.added_tracks.length > 0 || copperEdits.deleted_track_indices.length > 0 || copperEdits.scissors_cuts.length > 0 || Object.keys(copperEdits.widened_tracks).length > 0) && (
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 10.5, color: "#fbbf24" }}>
+                          <span>مضاف: {copperEdits.added_tracks.length} | محذوف: {copperEdits.deleted_track_indices.length} | قص: {copperEdits.scissors_cuts.length}</span>
+                          <button
+                            className="btn btn-sm"
+                            onClick={() =>
+                              updateConfig(
+                                { ...config, staging: { ...config.staging, copper_edits: { added_tracks: [], deleted_track_indices: [], widened_tracks: {}, scissors_cuts: [] } } },
+                                true
+                              )
+                            }
+                          >
+                            استعادة النحاس
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
                     <div className="card">
                       <div className="card-title">
                         <span>أدوات تعديل وحذف البلوكات (bCNC Editor)</span>
@@ -1005,14 +1177,41 @@ export default function App() {
           </div>
         </aside>
 
-        {/* Center Interactive v3.0 Pro Canvas */}
+        {/* Center Interactive v5.0 World-Class 2D/3D Canvas */}
         <main className="canvas-stage">
+          {/* Guided 5-Step Easy Workflow Bar (OpenBuilds CONTROL / gSender UX) */}
+          <div style={{ display: "flex", gap: 6, padding: "5px 12px", background: "#091020", borderBottom: "1px solid #1e293b", fontSize: 11, alignItems: "center", overflowX: "auto" }}>
+            <span style={{ color: "#64748b", fontWeight: 700, whiteSpace: "nowrap" }}>{lang === "ar" ? "خطوات العمل السهلة:" : "Quick Workflow:"}</span>
+            <button className={`btn btn-sm ${!config ? "btn-primary" : ""}`} style={{ padding: "2px 8px", fontSize: 10.5 }} onClick={() => fileInputRef.current?.click()}>
+              1. {lang === "ar" ? "فتح الملف" : "Open File"}
+            </button>
+            <span style={{ color: "#334155" }}>→</span>
+            <button className={`btn btn-sm ${config && tab === "machine" ? "btn-active" : ""}`} style={{ padding: "2px 8px", fontSize: 10.5 }} onClick={() => setTab("machine")}>
+              2. {lang === "ar" ? "الموضع والزاوية" : "Place & Rotate"}
+            </button>
+            <span style={{ color: "#334155" }}>→</span>
+            <button className={`btn btn-sm ${config && tab === "blocks" ? "btn-active" : ""}`} style={{ padding: "2px 8px", fontSize: 10.5 }} onClick={() => setTab("blocks")}>
+              3. {lang === "ar" ? "تعديل النحاس والقص" : "Edit Copper & Cut"}
+            </button>
+            <span style={{ color: "#334155" }}>→</span>
+            <button className={`btn btn-sm ${config && tab === "probe" ? "btn-active" : ""}`} style={{ padding: "2px 8px", fontSize: 10.5 }} onClick={() => setTab("probe")}>
+              4. {lang === "ar" ? "كشف النحاس Pin" : "Copper Probe Pin"}
+            </button>
+            <span style={{ color: "#334155" }}>→</span>
+            <button className={`btn btn-sm ${config && tab === "grbl" ? "btn-active" : ""}`} style={{ padding: "2px 8px", fontSize: 10.5 }} onClick={() => setTab("grbl")}>
+              5. {lang === "ar" ? "تشغيل bCNC" : "Run GRBL"}
+            </button>
+          </div>
+
           <div className="canvas-toolbar">
             <button className="btn btn-primary btn-sm" onClick={() => fileInputRef.current?.click()}>
-              <Upload size={13} /> فتح (.kicad_pcb / .nc)
+              <Upload size={13} /> {lang === "ar" ? "فتح (.kicad_pcb / .nc)" : "Open (.kicad_pcb / .nc)"}
             </button>
             <input ref={fileInputRef} type="file" accept=".kicad_pcb,.nc,.gcode,.tap,.ngc" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) handleFile(f); }} />
 
+            <button className={`btn btn-sm ${view3D ? "btn-active" : ""}`} onClick={() => setView3D((v) => !v)}>
+              <Box size={12} /> {view3D ? "عودة 2D" : "عرض 3D"}
+            </button>
             <button className={`btn btn-sm ${activeFace === "face1" ? "btn-active" : ""}`} onClick={() => { setActiveFace("face1"); setScrubIndex(null); }}>Face 1</button>
             <button className={`btn btn-sm ${activeFace === "face2" ? "btn-active" : ""}`} onClick={() => { setActiveFace("face2"); setScrubIndex(null); }}>Face 2</button>
             <button className={`btn btn-sm ${showCopperView ? "btn-active" : ""}`} onClick={() => setShowCopperView((v) => !v)}><Eye size={12} /> نحاس واقعي</button>
@@ -1030,12 +1229,15 @@ export default function App() {
 
             <span style={{ width: 1, height: 18, background: "#334155", margin: "0 2px" }} />
 
-            <button className={`btn btn-sm ${canvasMode === "select_block" ? "btn-active" : ""}`} onClick={() => setCanvasMode("select_block")}>مربع تحديد</button>
-            <button className={`btn btn-sm ${canvasMode === "move_board" ? "btn-active" : ""}`} onClick={() => setCanvasMode("move_board")}><Move size={12} /> تحريك اللوحة</button>
-            <button className={`btn btn-sm ${canvasMode === "ruler" ? "btn-active" : ""}`} onClick={() => setCanvasMode("ruler")}><Ruler size={12} /> مسطرة</button>
-            <button className={`btn btn-sm ${canvasMode === "edit_drills" ? "btn-active" : ""}`} onClick={() => setCanvasMode("edit_drills")}>حذف/تعديل ثقب</button>
-            <button className={`btn btn-sm ${canvasMode === "pick_test_hole" ? "btn-active" : ""}`} onClick={() => setCanvasMode("pick_test_hole")}><Crosshair size={12} /> Stage_00</button>
-            <button className={`btn btn-sm ${canvasMode === "add_tab" ? "btn-active" : ""}`} onClick={() => setCanvasMode("add_tab")}>± جسر Tab</button>
+            <button className={`btn btn-sm ${!view3D && canvasMode === "select_block" ? "btn-active" : ""}`} onClick={() => { setView3D(false); setCanvasMode("select_block"); }}>مربع تحديد</button>
+            <button className={`btn btn-sm ${!view3D && canvasMode === "move_board" ? "btn-active" : ""}`} onClick={() => { setView3D(false); setCanvasMode("move_board"); }}><Move size={12} /> تحريك اللوحة</button>
+            <button className={`btn btn-sm ${!view3D && canvasMode === "draw_trace" ? "btn-active" : ""}`} onClick={() => { setView3D(false); setCanvasMode("draw_trace"); }}><PenTool size={12} /> رسم نحاس</button>
+            <button className={`btn btn-sm ${!view3D && canvasMode === "edit_copper" ? "btn-active" : ""}`} onClick={() => { setView3D(false); setCanvasMode("edit_copper"); }}><Eraser size={12} /> حذف نحاس</button>
+            <button className={`btn btn-sm ${!view3D && canvasMode === "scissors_cut" ? "btn-danger" : ""}`} onClick={() => { setView3D(false); setCanvasMode("scissors_cut"); }}><Scissors size={12} /> مقص</button>
+            <button className={`btn btn-sm ${!view3D && canvasMode === "ruler" ? "btn-active" : ""}`} onClick={() => { setView3D(false); setCanvasMode("ruler"); }}><Ruler size={12} /> مسطرة</button>
+            <button className={`btn btn-sm ${!view3D && canvasMode === "edit_drills" ? "btn-active" : ""}`} onClick={() => { setView3D(false); setCanvasMode("edit_drills"); }}>تعديل ثقب</button>
+            <button className={`btn btn-sm ${!view3D && canvasMode === "pick_test_hole" ? "btn-active" : ""}`} onClick={() => { setView3D(false); setCanvasMode("pick_test_hole"); }}><Crosshair size={12} /> Stage_00</button>
+            <button className={`btn btn-sm ${!view3D && canvasMode === "add_tab" ? "btn-active" : ""}`} onClick={() => { setView3D(false); setCanvasMode("add_tab"); }}>± جسر Tab</button>
 
             {activeBlocks.length > 0 && (
               <div style={{ display: "flex", alignItems: "center", gap: 5, marginInlineStart: "auto", fontSize: 11 }}>
@@ -1068,12 +1270,23 @@ export default function App() {
                 <Play size={14} /> تجربة فورية بمثال جاهز (Demo Board)
               </button>
             </div>
+          ) : view3D ? (
+            <Pcb3DViewer
+              plan={result?.plan ?? null}
+              blocks={activeBlocks}
+              nccBlocks={activeFace === "face1" ? result?.preview.ncc_blocks_face1 ?? [] : []}
+              tracks={activeTracks}
+              pads={activePads}
+              drills={result?.preview.drill_points_face1 ?? []}
+              showRapids={showRapids}
+            />
           ) : (
             <CamCanvas
               config={config}
               plan={result?.plan ?? null}
               face1Blocks={result?.preview.face1_blocks ?? []}
               face2Blocks={result?.preview.face2_blocks ?? []}
+              nccBlocks={result?.preview.ncc_blocks_face1 ?? []}
               drillPoints={result?.preview.drill_points_face1 ?? []}
               padOverlays={activePads}
               copperTracks={activeTracks}
@@ -1092,9 +1305,35 @@ export default function App() {
               spindlePos={grblStatus.connected ? grblStatus.wpos : null}
               liveProbePoint={liveProbePoint}
               simToolPos={simToolPos}
+              drawTraceWidthMm={drawTraceWidth}
               onSelectBlocks={setSelectedBlockIds}
               onToggleBlockSelect={(id) => setSelectedBlockIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))}
               onMoveBoardCustomXY={(nx, ny) => updatePlacement({ anchor: "custom", custom_x_mm: nx, custom_y_mm: ny }, true, false)}
+              onAddCustomTrack={(x1, y1, x2, y2) => {
+                const cur = config.staging.copper_edits || { added_tracks: [], deleted_track_indices: [], widened_tracks: {}, scissors_cuts: [] };
+                const added = [...cur.added_tracks, { id: `tr_${Date.now()}`, face: activeFace, x1, y1, x2, y2, width_mm: drawTraceWidth, net: drawTraceNet }];
+                updateConfig({ ...config, staging: { ...config.staging, copper_edits: { ...cur, added_tracks: added } } }, true);
+                notify(`تم رسم مسار نحاس جديد (${drawTraceWidth}mm / ${drawTraceNet}) وتحديث العزل تلقائياً!`);
+              }}
+              onToggleDeleteTrack={(tIdx) => {
+                const cur = config.staging.copper_edits || { added_tracks: [], deleted_track_indices: [], widened_tracks: {}, scissors_cuts: [] };
+                const exists = cur.deleted_track_indices.includes(tIdx);
+                const nextDel = exists ? cur.deleted_track_indices.filter((x) => x !== tIdx) : [...cur.deleted_track_indices, tIdx];
+                updateConfig({ ...config, staging: { ...config.staging, copper_edits: { ...cur, deleted_track_indices: nextDel } } }, true);
+                notify(exists ? `تمت استعادة المسار النحاسي #${tIdx}` : `تم حذف المسار النحاسي #${tIdx} وإعادة حساب العزل!`);
+              }}
+              onWidenTrack={(tIdx) => {
+                const cur = config.staging.copper_edits || { added_tracks: [], deleted_track_indices: [], widened_tracks: {}, scissors_cuts: [] };
+                const nextExtra = Number(((cur.widened_tracks[tIdx] ?? 0) + 0.3).toFixed(2));
+                updateConfig({ ...config, staging: { ...config.staging, copper_edits: { ...cur, widened_tracks: { ...cur.widened_tracks, [tIdx]: nextExtra } } } }, true);
+                notify(`تم تعريض المسار النحاسي #${tIdx} بمقدار +${nextExtra}mm!`);
+              }}
+              onScissorsCut={(x1, y1, x2, y2) => {
+                const cur = config.staging.copper_edits || { added_tracks: [], deleted_track_indices: [], widened_tracks: {}, scissors_cuts: [] };
+                const cuts = [...cur.scissors_cuts, { id: `cut_${Date.now()}`, face: activeFace, x1, y1, x2, y2, gap_mm: scissorsGap }];
+                updateConfig({ ...config, staging: { ...config.staging, copper_edits: { ...cur, scissors_cuts: cuts } } }, true);
+                notify(`تم قص وفصل المسار بالمقص (فتحة ${scissorsGap}mm)!`);
+              }}
               onToggleDeleteDrill={(padIdx) => {
                 const cur = config.staging.drill_edits || { deleted_indices: [], added_drills: [], diameter_overrides: {} };
                 const exists = cur.deleted_indices.includes(padIdx);
@@ -1203,6 +1442,45 @@ export default function App() {
             notify(`تم حفظ التعديلات على ${fname} داخل حزمة ZIP!`);
           }}
         />
+      )}
+
+      {reportHtml && (
+        <div
+          style={{ position: "fixed", inset: 0, background: "rgba(2,6,23,0.85)", zIndex: 110, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}
+          onClick={() => setReportHtml(null)}
+        >
+          <div
+            className="card"
+            style={{ width: "min(1040px, 95vw)", height: "min(820px, 92vh)", display: "flex", flexDirection: "column", gap: 8, background: "#0f172a" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <b style={{ color: "#38bdf8" }}>التقرير الهندسي ودليل التشغيل القابل للطباعة (PCB_Workshop_Report.html)</b>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button
+                  className="btn btn-success btn-sm"
+                  onClick={() => {
+                    const blob = new Blob([reportHtml], { type: "text/html" });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement("a");
+                    a.href = url;
+                    a.download = "PCB_Workshop_Report.html";
+                    a.click();
+                    URL.revokeObjectURL(url);
+                  }}
+                >
+                  تنزيل HTML / PDF
+                </button>
+                <button className="btn btn-sm" onClick={() => setReportHtml(null)}>إغلاق</button>
+              </div>
+            </div>
+            <iframe
+              title="PCB Workshop Report"
+              srcDoc={reportHtml}
+              style={{ flex: 1, border: "1px solid #334155", borderRadius: 8, background: "#fff" }}
+            />
+          </div>
+        </div>
       )}
     </div>
   );

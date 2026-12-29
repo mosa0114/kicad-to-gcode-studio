@@ -32,6 +32,14 @@ class PanelConfig(BaseModel):
     gap_mm: float = Field(default=5.0, ge=2.0, le=30.0)
 
 
+class NccClearingConfig(BaseModel):
+    enabled: bool = False
+    tool_diameter_mm: float = 0.8
+    overlap_pct: float = 25.0
+    angle_deg: float = 45.0
+    clearance_margin_mm: float = 0.25
+
+
 class MillingConfig(BaseModel):
     mode: Literal["isolation", "voronoi"] = "isolation"
     vbit_tip_mm: float = 0.10
@@ -48,6 +56,7 @@ class MillingConfig(BaseModel):
     drill_depth_mm: float = -2.0
     drill_feed_mm_min: float = 100.0
     optimize_tsp: bool = True  # bCNC-style block nearest-neighbor TSP reordering
+    ncc_clearing: NccClearingConfig = Field(default_factory=NccClearingConfig)
 
 
 class CustomTab(BaseModel):
@@ -132,6 +141,34 @@ class DrillEdits(BaseModel):
     diameter_overrides: dict[int, float] = Field(default_factory=dict)
 
 
+class CustomCopperTrack(BaseModel):
+    id: str
+    face: Literal["face1", "face2"] = "face1"
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    width_mm: float = 1.0
+    net: str = "CUSTOM"
+
+
+class ScissorsCut(BaseModel):
+    id: str
+    face: Literal["face1", "face2"] = "face1"
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    gap_mm: float = 1.0
+
+
+class CopperEdits(BaseModel):
+    added_tracks: list[CustomCopperTrack] = Field(default_factory=list)
+    deleted_track_indices: list[int] = Field(default_factory=list)
+    widened_tracks: dict[int, float] = Field(default_factory=dict)
+    scissors_cuts: list[ScissorsCut] = Field(default_factory=list)
+
+
 class StageConfig(BaseModel):
     generate_stage0_test_hole: bool = True
     test_hole_xy: tuple[float, float] | None = None  # User-selected pad in CNC coords
@@ -142,6 +179,7 @@ class StageConfig(BaseModel):
     block_transforms: dict[int, BlockTransform] = Field(default_factory=dict)
     block_order: list[int] = Field(default_factory=list)
     drill_edits: DrillEdits = Field(default_factory=DrillEdits)
+    copper_edits: CopperEdits = Field(default_factory=CopperEdits)
 
 
 class JobConfig(BaseModel):

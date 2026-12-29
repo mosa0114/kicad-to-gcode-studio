@@ -31,6 +31,8 @@ import type {
 import { parseKicadPcbText, type RawBoardData, type RawPad, type RawTrack } from "./sexprKicad";
 import { applyBilinearAutolevel, calcVbitEffectiveWidth } from "./camMath";
 import { parseRawGcodeToBlocks, type ImportedGcodeProgram } from "./gcodeImport";
+import { applyScissorsCuts, generateNccRubOutBlocks } from "./nccClearing";
+import { generateWorkshopReportHtml } from "./workshopReport";
 
 type Ring = [number, number][];
 type Poly = Ring[];
@@ -841,6 +843,8 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
   );
   const drillEdits = cfg.staging.drill_edits || { deleted_indices: [], added_drills: [], diameter_overrides: {} };
   const deletedDrillSet = new Set(drillEdits.deleted_indices);
+  const copperEdits = cfg.staging.copper_edits || { added_tracks: [], deleted_track_indices: [], widened_tracks: {}, scissors_cuts: [] };
+  const deletedTrackSet = new Set(copperEdits.deleted_track_indices);
 
   const buildLayer = (layerName: "B.Cu" | "F.Cu", face: "face1" | "face2") => {
     const passes = Math.max(1, Math.min(5, Math.round(cfg.milling.passes ?? 1)));
@@ -849,6 +853,9 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
     const blocks: PreviewBlock[] = [];
     const padOverlays: PadOverlay[] = [];
     const trackOverlays: CopperTrackOverlay[] = [];
+    const nccKeepoutPolys: Poly[] = [];
+    const nccCfg = cfg.milling.ncc_clearing;
+    const nccExpandR = nccCfg?.enabled ? nccCfg.tool_diameter_mm / 2 + (nccCfg.clearance_margin_mm ?? 0.25) : 0;
 
     let pthCounter = 0;
     for (const p of panelPads) {
@@ -875,11 +882,49 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
       });
     }
 
+    let trkCounter = 0;
     for (const t of panelTracks) {
       if (t.layer !== layerName) continue;
+      const tIdx = trkCounter++;
       const [x1, y1] = mapPoint(t.x1, t.y1, face);
       const [x2, y2] = mapPoint(t.x2, t.y2, face);
-      trackOverlays.push({ x1, y1, x2, y2, width: t.width, net: t.netName });
+      const extraW = copperEdits.widened_tracks[tIdx] ?? 0;
+      trackOverlays.push({
+        index: tIdx,
+        x1,
+        y1,
+        x2,
+        y2,
+        width: Number((t.width + extraW).toFixed(3)),
+        net: t.netName,
+        deleted: face === "face1" && deletedTrackSet.has(tIdx),
+      });
+    }
+
+    // Add user-drawn custom copper traces directly in CNC coords!
+    for (const ct of copperEdits.added_tracks) {
+      if (ct.face !== face) continue;
+      trackOverlays.push({
+        index: -1,
+        x1: ct.x1,
+        y1: ct.y1,
+        x2: ct.x2,
+        y2: ct.y2,
+        width: ct.width_mm,
+        net: ct.net,
+        custom: true,
+      });
+    }
+
+    if (nccCfg?.enabled && face === "face1") {
+      for (const po of padOverlays) {
+        if (po.deleted) continue;
+        nccKeepoutPolys.push(makeCirclePoly(po.x, po.y, Math.max(po.w, po.h) / 2 + nccExpandR));
+      }
+      for (const tr of trackOverlays) {
+        if (tr.deleted) continue;
+        nccKeepoutPolys.push(makeCapsulePoly(tr.x1, tr.y1, tr.x2, tr.y2, tr.width / 2 + nccExpandR));
+      }
     }
 
     for (let passIdx = 0; passIdx < passes; passIdx++) {
@@ -893,6 +938,7 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
       };
 
       for (const po of padOverlays) {
+        if (po.deleted) continue;
         if (po.shape === "rect" || po.shape === "roundrect") {
           addPoly(po.net, makeRectPoly(po.x, po.y, po.w + toolR * 2, po.h + toolR * 2, po.angle));
         } else if (po.shape === "oval") {
@@ -908,6 +954,7 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
       }
 
       for (const tr of trackOverlays) {
+        if (tr.deleted) continue;
         addPoly(tr.net, makeCapsulePoly(tr.x1, tr.y1, tr.x2, tr.y2, tr.width / 2 + toolR));
       }
 
@@ -938,8 +985,22 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
     }
 
     const ordered = cfg.milling.optimize_tsp && blocks.length > 1 ? optimizeTsp(blocks) : blocks;
-    const edited = face === "face1" ? applyBlockEdits(ordered, cfg) : ordered;
-    return { blocks: edited, padOverlays, trackOverlays };
+    let edited = face === "face1" ? applyBlockEdits(ordered, cfg) : ordered;
+    const faceCuts = copperEdits.scissors_cuts.filter((sc) => sc.face === face);
+    if (faceCuts.length > 0) {
+      edited = applyScissorsCuts(edited, faceCuts);
+    }
+    const nccBlocks =
+      nccCfg?.enabled && face === "face1"
+        ? generateNccRubOutBlocks(
+            plan.work_bbox,
+            nccKeepoutPolys,
+            nccCfg.tool_diameter_mm,
+            nccCfg.overlap_pct,
+            nccCfg.angle_deg
+          )
+        : [];
+    return { blocks: edited, padOverlays, trackOverlays, nccBlocks };
   };
 
   const layer1 = buildLayer("B.Cu", "face1");
@@ -969,6 +1030,17 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
   if (cfg.milling.generate_deepcut) {
     files[`02_Face2_Top_Copper_DeepCut_${cfg.milling.deepcut_z_mm.toFixed(2)}mm.nc`] = maybeWarp(
       blocksToGcode(layer2.blocks, cfg, cfg.milling.deepcut_z_mm, "02_Face2_DeepCut.nc", `Top Copper DeepCut Z=${cfg.milling.deepcut_z_mm}mm`)
+    );
+  }
+  if (layer1.nccBlocks.length > 0) {
+    files["05_Copper_Clearing_NCC_RubOut.nc"] = maybeWarp(
+      blocksToGcode(
+        layer1.nccBlocks,
+        cfg,
+        cfg.milling.z_work_mm,
+        "05_Copper_Clearing_NCC_RubOut.nc",
+        `Non-Copper Clearing Rub-Out [Tool ${cfg.milling.ncc_clearing?.tool_diameter_mm ?? 0.8}mm | ${cfg.milling.ncc_clearing?.angle_deg ?? 45}deg]`
+      )
     );
   }
 
@@ -1132,9 +1204,13 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
       pad_overlays_face2: layer2.padOverlays,
       copper_tracks_face1: layer1.trackOverlays,
       copper_tracks_face2: layer2.trackOverlays,
+      ncc_blocks_face1: layer1.nccBlocks,
       clearance_problems: clearanceProblems,
     },
   };
+  files["PCB_Workshop_Report.html"] = generateWorkshopReportHtml(response, cfg, files);
+  response.generated_files = Object.keys(files).sort();
+  proj.files = files;
   proj.lastResponse = response;
   return response;
 }

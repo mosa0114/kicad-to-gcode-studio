@@ -83,11 +83,11 @@ def run_pcb2gcode(
 
     # Pass 1: Back-aligned drills (matches Face 1 Bottom Copper 100%)
     cmd_back = [*base_cmd, "--drill-side", "back", "--drill-output", "drill_back.ngc"]
-    subprocess.run(cmd_back, check=True, capture_output=True, text=True)
+    subprocess.run(cmd_back, check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True)
 
     # Pass 2: Front-aligned drills (matches Face 2 Top Copper after flip)
     cmd_front = [*base_cmd, "--drill-side", "front", "--drill-output", "drill_front.ngc"]
-    subprocess.run(cmd_front, check=True, capture_output=True, text=True)
+    subprocess.run(cmd_front, check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True)
 
     return {
         "back": out_dir / "back.ngc",

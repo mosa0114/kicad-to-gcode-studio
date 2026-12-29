@@ -17,13 +17,17 @@ export type CanvasMode =
   | "ruler"
   | "edit_drills"
   | "pick_test_hole"
-  | "add_tab";
+  | "add_tab"
+  | "draw_trace"
+  | "edit_copper"
+  | "scissors_cut";
 
 interface CamCanvasProps {
   config: JobConfig;
   plan: CoordinatePlan | null;
   face1Blocks: PreviewBlock[];
   face2Blocks: PreviewBlock[];
+  nccBlocks?: PreviewBlock[];
   drillPoints: [number, number][];
   padOverlays: PadOverlay[];
   copperTracks: CopperTrackOverlay[];
@@ -42,6 +46,7 @@ interface CamCanvasProps {
   spindlePos?: [number, number, number] | null;
   liveProbePoint?: [number, number] | null;
   simToolPos?: [number, number] | null;
+  drawTraceWidthMm?: number;
   onSelectBlocks: (ids: number[]) => void;
   onToggleBlockSelect: (blockId: number) => void;
   onMoveBoardCustomXY: (newXMin: number, newYMin: number) => void;
@@ -50,6 +55,10 @@ interface CamCanvasProps {
   onPickTestHole: (xy: [number, number]) => void;
   onAddCustomTab: (tab: CustomTab) => void;
   onDeleteCustomTab: (tabIndex: number) => void;
+  onAddCustomTrack?: (x1: number, y1: number, x2: number, y2: number) => void;
+  onToggleDeleteTrack?: (trackIndex: number) => void;
+  onWidenTrack?: (trackIndex: number) => void;
+  onScissorsCut?: (x1: number, y1: number, x2: number, y2: number) => void;
 }
 
 export const CamCanvas: React.FC<CamCanvasProps> = ({
@@ -57,6 +66,7 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
   plan,
   face1Blocks,
   face2Blocks,
+  nccBlocks = [],
   drillPoints,
   padOverlays,
   copperTracks,
@@ -75,6 +85,7 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
   spindlePos,
   liveProbePoint,
   simToolPos,
+  drawTraceWidthMm = 1.0,
   onSelectBlocks,
   onToggleBlockSelect,
   onMoveBoardCustomXY,
@@ -83,6 +94,10 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
   onPickTestHole,
   onAddCustomTab,
   onDeleteCustomTab,
+  onAddCustomTrack,
+  onToggleDeleteTrack,
+  onWidenTrack,
+  onScissorsCut,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -94,6 +109,8 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
   const [hoverPad, setHoverPad] = useState<PadOverlay | null>(null);
   const [rulerPts, setRulerPts] = useState<[[number, number] | null, [number, number] | null]>([null, null]);
   const [marquee, setMarquee] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const [traceStart, setTraceStart] = useState<[number, number] | null>(null);
+  const [scissorsDrag, setScissorsDrag] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
 
   const panRef = useRef<{ active: boolean; sx: number; sy: number; ox: number; oy: number }>({
     active: false, sx: 0, sy: 0, ox: 0, oy: 0,
@@ -102,6 +119,7 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
     active: false, startCncX: 0, startCncY: 0, origXMin: 0, origYMin: 0,
   });
   const marqueeStartRef = useRef<{ active: boolean; sx: number; sy: number }>({ active: false, sx: 0, sy: 0 });
+  const scissorsStartRef = useRef<{ active: boolean; sx: number; sy: number }>({ active: false, sx: 0, sy: 0 });
 
   useEffect(() => {
     const el = containerRef.current;
@@ -223,23 +241,41 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
         ctx.fillText(label, labelX, py - 10);
       }
 
-      // Realistic Copper Traces & Pads Preview (PCB TraceMill Style!)
-      if (showCopperView) {
+      // Realistic Copper Traces & Pads Preview (auto-shown in draw_trace / edit_copper modes too!)
+      if (showCopperView || mode === "draw_trace" || mode === "edit_copper") {
         ctx.save();
         ctx.lineCap = "round";
-        ctx.strokeStyle = "#d97706";
         for (const tr of copperTracks) {
           const [x1, y1] = cncToScreen(tr.x1, tr.y1, vp);
           const [x2, y2] = cncToScreen(tr.x2, tr.y2, vp);
-          ctx.lineWidth = Math.max(1.5, tr.width * vp.scale);
+          ctx.strokeStyle = tr.deleted ? "rgba(239, 68, 68, 0.35)" : tr.custom ? "#fbbf24" : "#d97706";
+          if (tr.deleted) ctx.setLineDash([4, 4]);
+          else ctx.setLineDash([]);
+          ctx.lineWidth = Math.max(1.8, tr.width * vp.scale);
           ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
         }
+        ctx.setLineDash([]);
         for (const p of padOverlays) {
+          if (p.deleted) continue;
           const [px, py] = cncToScreen(p.x, p.y, vp);
           ctx.fillStyle = "#f59e0b";
           ctx.beginPath();
           ctx.ellipse(px, py, Math.max(2, (p.w / 2) * vp.scale), Math.max(2, (p.h / 2) * vp.scale), (-p.angle * Math.PI) / 180, 0, Math.PI * 2);
           ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      // NCC Copper Rub-Out Hatch Paths (violet/magenta — FlatCAM NCC / CopperCAM)
+      if (activeFace === "face1" && nccBlocks.length > 0) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(217, 70, 239, 0.65)";
+        ctx.lineWidth = 1.25;
+        for (const nb of nccBlocks) {
+          if (nb.points.length < 2) continue;
+          const [x1, y1] = cncToScreen(nb.points[0][0], nb.points[0][1], vp);
+          const [x2, y2] = cncToScreen(nb.points[1][0], nb.points[1][1], vp);
+          ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
         }
         ctx.restore();
       }
@@ -419,6 +455,31 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
       ctx.strokeRect(rx, ry, rw, rh);
     }
 
+    // 7a-1. Live Draw Copper Trace Preview
+    if (mode === "draw_trace" && traceStart && cursorCnc) {
+      const [s1x, s1y] = cncToScreen(traceStart[0], traceStart[1], vp);
+      const [s2x, s2y] = cncToScreen(cursorCnc[0], cursorCnc[1], vp);
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.strokeStyle = "#facc15";
+      ctx.lineWidth = Math.max(2.5, drawTraceWidthMm * vp.scale);
+      ctx.beginPath(); ctx.moveTo(s1x, s1y); ctx.lineTo(s2x, s2y); ctx.stroke();
+      ctx.restore();
+    }
+
+    // 7a-2. Live Scissors Cut Drag Line
+    if (scissorsDrag) {
+      ctx.save();
+      ctx.strokeStyle = "#ef4444";
+      ctx.lineWidth = 2.2;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(scissorsDrag.x0, scissorsDrag.y0);
+      ctx.lineTo(scissorsDrag.x1, scissorsDrag.y1);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     // 7b. Live Probing Point Indicator (during Live Copper Autolevel Scan)
     if (liveProbePoint) {
       const [px, py] = cncToScreen(liveProbePoint[0], liveProbePoint[1], vp);
@@ -456,10 +517,10 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
     ctx.fillStyle = "#f8fafc"; ctx.font = "bold 10px monospace";
     ctx.fillText("(0,0)", ox + 4, oy + 12);
   }, [
-    size, vp, config, plan, face1Blocks, face2Blocks, drillPoints, padOverlays, copperTracks,
+    size, vp, config, plan, face1Blocks, face2Blocks, nccBlocks, drillPoints, padOverlays, copperTracks,
     clearanceProblems, heightmap, showHeatmap, showCopperView, showRapids, showProblems,
     activeFace, showDrills, showCutout, mode, selectedBlockIds, scrubIndex, rulerPts, cursorCnc, marquee,
-    spindlePos, liveProbePoint, simToolPos,
+    spindlePos, liveProbePoint, simToolPos, traceStart, drawTraceWidthMm, scissorsDrag,
   ]);
 
   const handleWheel = (e: React.WheelEvent) => {
@@ -486,6 +547,9 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
     }
     if (mode === "select_block") {
       marqueeStartRef.current = { active: true, sx, sy };
+    }
+    if (mode === "scissors_cut") {
+      scissorsStartRef.current = { active: true, sx, sy };
     }
   };
 
@@ -519,6 +583,10 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
       }
       return;
     }
+    if (scissorsStartRef.current.active) {
+      setScissorsDrag({ x0: scissorsStartRef.current.sx, y0: scissorsStartRef.current.sy, x1: sx, y1: sy });
+      return;
+    }
 
     // Hover pad inspector
     let found: PadOverlay | null = null;
@@ -544,7 +612,16 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
       onSelectBlocks(hitIds);
       setMarquee(null);
     }
+    if (scissorsStartRef.current.active && scissorsDrag) {
+      const [c0x, c0y] = screenToCnc(scissorsDrag.x0, scissorsDrag.y0, vp);
+      const [c1x, c1y] = screenToCnc(scissorsDrag.x1, scissorsDrag.y1, vp);
+      if (Math.hypot(c1x - c0x, c1y - c0y) > 0.5) {
+        onScissorsCut?.(Number(c0x.toFixed(3)), Number(c0y.toFixed(3)), Number(c1x.toFixed(3)), Number(c1y.toFixed(3)));
+      }
+      setScissorsDrag(null);
+    }
     marqueeStartRef.current.active = false;
+    scissorsStartRef.current.active = false;
   };
 
   const handleClick = (e: React.MouseEvent) => {
@@ -554,6 +631,36 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
 
     if (mode === "ruler") {
       setRulerPts((prev) => (!prev[0] || prev[1] ? [[cx, cy], null] : [prev[0], [cx, cy]]));
+      return;
+    }
+
+    if (mode === "draw_trace") {
+      if (!traceStart) {
+        setTraceStart([Number(cx.toFixed(3)), Number(cy.toFixed(3))]);
+      } else {
+        onAddCustomTrack?.(traceStart[0], traceStart[1], Number(cx.toFixed(3)), Number(cy.toFixed(3)));
+        setTraceStart(null);
+      }
+      return;
+    }
+
+    if (mode === "edit_copper") {
+      // Find closest copper track segment
+      let bestIdx = -1;
+      let bestDist = 3.0;
+      for (const tr of copperTracks) {
+        if (tr.index === undefined || tr.index < 0) continue;
+        const dx = tr.x2 - tr.x1, dy = tr.y2 - tr.y1;
+        const len2 = dx * dx + dy * dy;
+        const t = len2 > 1e-6 ? Math.max(0, Math.min(1, ((cx - tr.x1) * dx + (cy - tr.y1) * dy) / len2)) : 0;
+        const px = tr.x1 + t * dx, py = tr.y1 + t * dy;
+        const d = Math.hypot(cx - px, cy - py);
+        if (d < bestDist) { bestDist = d; bestIdx = tr.index; }
+      }
+      if (bestIdx >= 0) {
+        if (e.altKey || e.ctrlKey) onWidenTrack?.(bestIdx);
+        else onToggleDeleteTrack?.(bestIdx);
+      }
       return;
     }
 
