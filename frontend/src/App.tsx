@@ -16,8 +16,27 @@ import {
   Plus,
   Trash2,
   FolderOpen,
+  RotateCw,
+  Move,
+  Ruler,
+  Undo2,
+  Redo2,
+  ArrowUp,
+  ArrowDown,
+  FlipHorizontal2,
+  Eye,
+  AlertOctagon,
 } from "lucide-react";
-import type { CustomTab, GenerateResponse, HeightMapGrid, JobConfig, MachineProfile, ParsedBoard } from "./types/studio";
+import type {
+  BlockTransform,
+  CustomTab,
+  GenerateResponse,
+  HeightMapGrid,
+  JobConfig,
+  MachineProfile,
+  ParsedBoard,
+  PlacementAnchor,
+} from "./types/studio";
 import {
   detectRuntimeMode,
   downloadProjectZip,
@@ -31,6 +50,7 @@ import {
   setProjectHeightmap,
   uploadPcbFile,
 } from "./api/client";
+import { defaultPlacement } from "./engine/browserCam";
 import { SAMPLE_KICAD_PCB } from "./engine/sampleBoard";
 import { calcMultiPassTrenchWidth, calcVbitEffectiveWidth, estimateGcodeStats, formatDuration } from "./engine/camMath";
 import { CamCanvas, type CanvasMode } from "./components/CamCanvas";
@@ -45,24 +65,31 @@ export default function App() {
   const [projectId, setProjectId] = useState<string | null>(null);
   const [board, setBoard] = useState<ParsedBoard | null>(null);
   const [config, setConfig] = useState<JobConfig | null>(null);
+  const [undoStack, setUndoStack] = useState<JobConfig[]>([]);
+  const [redoStack, setRedoStack] = useState<JobConfig[]>([]);
   const [result, setResult] = useState<GenerateResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [runtimeMode, setRuntimeMode] = useState<"local_server" | "browser_standalone">("browser_standalone");
   const [toast, setToast] = useState<string>("");
   const [tab, setTab] = useState<SidebarTab>("machine");
 
-  // Canvas states
+  // Canvas & Visual Inspector states
   const [activeFace, setActiveFace] = useState<"face1" | "face2">("face1");
   const [showDrills, setShowDrills] = useState(true);
   const [showCutout, setShowCutout] = useState(true);
+  const [showCopperView, setShowCopperView] = useState(false);
+  const [showRapids, setShowRapids] = useState(false);
+  const [showProblems, setShowProblems] = useState(true);
   const [canvasMode, setCanvasMode] = useState<CanvasMode>("select_block");
   const [selectedBlockIds, setSelectedBlockIds] = useState<number[]>([]);
   const [scrubIndex, setScrubIndex] = useState<number | null>(null);
   const [repairDepth, setRepairDepth] = useState<number>(-0.08);
+  const [customDrillDia, setCustomDrillDia] = useState<number>(1.0);
   const [heightmap, setHeightmap] = useState<HeightMapGrid | null>(null);
   const [showHeatmap, setShowHeatmap] = useState(true);
   const [inspectFile, setInspectFile] = useState<{ name: string; content: string } | null>(null);
   const [estTimeStr, setEstTimeStr] = useState<string>("");
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const configImportRef = useRef<HTMLInputElement>(null);
 
@@ -71,14 +98,9 @@ export default function App() {
     fetchPresets().then(setPresets).catch(() => {});
   }, []);
 
-  const loadDemoBoard = async () => {
-    const demoFile = new File([SAMPLE_KICAD_PCB], "Demo_WalkieTalkie.kicad_pcb", { type: "text/plain" });
-    await handleFile(demoFile);
-  };
-
   const notify = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(""), 4500);
+    setTimeout(() => setToast(""), 4200);
   };
 
   const runGenerate = async (pid: string, cfg: JobConfig) => {
@@ -98,6 +120,101 @@ export default function App() {
     }
   };
 
+  const updateConfig = (next: JobConfig, autoRegen = false, recordUndo = true) => {
+    if (recordUndo && config) {
+      setUndoStack((prev) => [...prev.slice(-24), config]);
+      setRedoStack([]);
+    }
+    setConfig(next);
+    if (autoRegen && projectId) {
+      runGenerate(projectId, next);
+    }
+  };
+
+  const handleUndo = () => {
+    if (!config || undoStack.length === 0) return;
+    const prev = undoStack[undoStack.length - 1];
+    setUndoStack((s) => s.slice(0, -1));
+    setRedoStack((s) => [...s, config]);
+    setConfig(prev);
+    if (projectId) runGenerate(projectId, prev);
+    notify("تم التراجع (Undo)");
+  };
+
+  const handleRedo = () => {
+    if (!config || redoStack.length === 0) return;
+    const next = redoStack[redoStack.length - 1];
+    setRedoStack((s) => s.slice(0, -1));
+    setUndoStack((s) => [...s, config]);
+    setConfig(next);
+    if (projectId) runGenerate(projectId, next);
+    notify("تمت الإعادة (Redo)");
+  };
+
+  const handleDeleteSelectedBlocks = () => {
+    if (!config || selectedBlockIds.length === 0) return;
+    const transforms = { ...(config.staging.block_transforms || {}) };
+    for (const id of selectedBlockIds) {
+      const cur: BlockTransform = transforms[id] || { dx: 0, dy: 0, rotate_deg: 0, inverted: false, deleted: false };
+      transforms[id] = { ...cur, deleted: true };
+    }
+    updateConfig({ ...config, staging: { ...config.staging, block_transforms: transforms } }, true);
+    notify(`تم حذف ${selectedBlockIds.length} مسار/بلوك (اضغط Undo للتراجع)`);
+    setSelectedBlockIds([]);
+  };
+
+  // Keyboard shortcuts: Ctrl+Z, Ctrl+Y, Delete, Escape
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (inspectFile) return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        handleUndo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        handleRedo();
+      } else if (e.key === "Delete" || e.key === "Backspace") {
+        if (selectedBlockIds.length > 0) {
+          e.preventDefault();
+          handleDeleteSelectedBlocks();
+        }
+      } else if (e.key === "Escape") {
+        setSelectedBlockIds([]);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  const handleFile = async (file: File) => {
+    setLoading(true);
+    try {
+      const up = await uploadPcbFile(file);
+      const initCfg: JobConfig = { ...up.config, placement: up.config.placement || defaultPlacement() };
+      setProjectId(up.project_id);
+      setBoard(up.board);
+      setConfig(initCfg);
+      setUndoStack([]);
+      setRedoStack([]);
+      setSelectedBlockIds([]);
+      setScrubIndex(null);
+      setHeightmap(null);
+      setInspectFile(null);
+      await runGenerate(up.project_id, initCfg);
+      notify(`تم تحميل وتوليد ${file.name} بنجاح!`);
+    } catch (e: any) {
+      notify(`خطأ تحميل الملف: ${e.message}`);
+      setLoading(false);
+    }
+  };
+
+  const loadDemoBoard = async () => {
+    const demoFile = new File([SAMPLE_KICAD_PCB], "Demo_WalkieTalkie.kicad_pcb", { type: "text/plain" });
+    await handleFile(demoFile);
+  };
+
   const handleSetHeightmap = async (grid: HeightMapGrid | null, nextConfig?: JobConfig) => {
     setHeightmap(grid);
     const activeCfg = nextConfig ?? config;
@@ -108,52 +225,45 @@ export default function App() {
     }
   };
 
-  const handleOpenInspector = async (fname: string) => {
-    if (!projectId) return;
-    try {
-      const content = await readGeneratedFile(projectId, fname);
-      setInspectFile({ name: fname, content });
-    } catch (e: any) {
-      notify(`تعذر فتح الملف: ${e.message}`);
-    }
-  };
-
-  const handleExportProjectJson = () => {
+  const updatePlacement = (patch: Partial<NonNullable<JobConfig["placement"]>>, autoRegen = true, recordUndo = true) => {
     if (!config) return;
-    const blob = new Blob([JSON.stringify(config, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${(board?.file_name || "project").replace(/\.kicad_pcb$/i, "")}.k2g.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    notify("تم حفظ ملف إعدادات المشروع (.k2g.json)");
+    const cur = config.placement || defaultPlacement();
+    const nextPl = { ...cur, ...patch };
+    updateConfig(
+      {
+        ...config,
+        placement: nextPl,
+        offsets: {
+          ...config.offsets,
+          auto_center_between_screws: nextPl.anchor === "center_screws",
+        },
+      },
+      autoRegen,
+      recordUndo
+    );
   };
 
-  const handleFile = async (file: File) => {
-    setLoading(true);
-    try {
-      const up = await uploadPcbFile(file);
-      setProjectId(up.project_id);
-      setBoard(up.board);
-      setConfig(up.config);
-      setSelectedBlockIds([]);
-      setScrubIndex(null);
-      setHeightmap(null);
-      setInspectFile(null);
-      await runGenerate(up.project_id, up.config);
-      notify(`تم تحميل وتوليد ${file.name} بنجاح!`);
-    } catch (e: any) {
-      notify(`خطأ تحميل الملف: ${e.message}`);
-      setLoading(false);
+  const transformSelectedBlocks = (patchFn: (cur: BlockTransform) => BlockTransform, msg: string) => {
+    if (!config || selectedBlockIds.length === 0) return;
+    const transforms = { ...(config.staging.block_transforms || {}) };
+    for (const id of selectedBlockIds) {
+      const cur: BlockTransform = transforms[id] || { dx: 0, dy: 0, rotate_deg: 0, inverted: false, deleted: false };
+      transforms[id] = patchFn(cur);
     }
+    updateConfig({ ...config, staging: { ...config.staging, block_transforms: transforms } }, true);
+    notify(msg);
   };
 
-  const updateConfig = (next: JobConfig, autoRegen = false) => {
-    setConfig(next);
-    if (autoRegen && projectId) {
-      runGenerate(projectId, next);
-    }
+  const reorderBlock = (blockId: number, delta: -1 | 1) => {
+    if (!config || !result) return;
+    const ids = (config.staging.block_order?.length
+      ? [...config.staging.block_order]
+      : result.preview.face1_blocks.map((b) => b.id));
+    const idx = ids.indexOf(blockId);
+    const tgt = idx + delta;
+    if (idx < 0 || tgt < 0 || tgt >= ids.length) return;
+    [ids[idx], ids[tgt]] = [ids[tgt], ids[idx]];
+    updateConfig({ ...config, staging: { ...config.staging, block_order: ids } }, true);
   };
 
   const nudgeOffset = (dx: number, dy: number, face2Only = false) => {
@@ -173,6 +283,16 @@ export default function App() {
           },
     };
     updateConfig(next, true);
+  };
+
+  const handleOpenInspector = async (fname: string) => {
+    if (!projectId) return;
+    try {
+      const content = await readGeneratedFile(projectId, fname);
+      setInspectFile({ name: fname, content });
+    } catch (e: any) {
+      notify(`تعذر فتح الملف: ${e.message}`);
+    }
   };
 
   const handleExportRepair = async (mode: "selected" | "resume") => {
@@ -207,18 +327,45 @@ export default function App() {
     }
   };
 
+  const handleExportProjectJson = () => {
+    if (!config) return;
+    const blob = new Blob([JSON.stringify(config, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${(board?.file_name || "project").replace(/\.kicad_pcb$/i, "")}.k2g.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    notify("تم حفظ ملف إعدادات المشروع (.k2g.json)");
+  };
+
   const activeBlocks = result ? (activeFace === "face1" ? result.preview.face1_blocks : result.preview.face2_blocks) : [];
+  const activePads = result ? (activeFace === "face1" ? result.preview.pad_overlays_face1 || [] : result.preview.pad_overlays_face2 || []) : [];
+  const activeTracks = result ? (activeFace === "face1" ? result.preview.copper_tracks_face1 || [] : result.preview.copper_tracks_face2 || []) : [];
+  const clearanceProblems = result?.preview.clearance_problems || [];
+  const pl = config?.placement || defaultPlacement();
+  const drillEdits = config?.staging.drill_edits || { deleted_indices: [], added_drills: [], diameter_overrides: {} };
+  const deletedBlockCount = Object.values(config?.staging.block_transforms || {}).filter((t) => t.deleted).length;
 
   return (
     <div className="studio-shell">
-      {/* Top Bar */}
       <header className="topbar">
         <div className="brand">
           <Cpu size={20} />
           <span>KiCad-to-GCode Studio</span>
           <span className="badge badge-info" style={{ fontSize: 10 }}>
-            {runtimeMode === "local_server" ? "Local Full Engine (KiCad + pcb2gcode)" : "GitHub Web Engine + WebSerial USB"}
+            {runtimeMode === "local_server" ? "Local Pro Engine v3.0" : "v3.0 Pro (bCNC + FlatCAM + WebSerial)"}
           </span>
+          {config && (
+            <div style={{ display: "flex", gap: 4, marginInlineStart: 6 }}>
+              <button className="btn btn-sm" disabled={undoStack.length === 0} onClick={handleUndo} title="تراجع Ctrl+Z">
+                <Undo2 size={13} />
+              </button>
+              <button className="btn btn-sm" disabled={redoStack.length === 0} onClick={handleRedo} title="إعادة Ctrl+Y">
+                <Redo2 size={13} />
+              </button>
+            </div>
+          )}
         </div>
 
         <PreflightBanner
@@ -226,20 +373,16 @@ export default function App() {
           preflight={result?.preflight ?? null}
           loading={loading}
           isLocalServer={runtimeMode === "local_server"}
-          onDownloadZip={() => {
-            if (projectId) downloadProjectZip(projectId).catch((e) => notify(e.message));
-          }}
+          onDownloadZip={() => { if (projectId) downloadProjectZip(projectId).catch((e) => notify(e.message)); }}
           onExportFolder={handleExportFolder}
         />
       </header>
 
-      {/* Main 3-Column Studio */}
       <div className="workspace-grid">
-        {/* Left Controls Sidebar */}
         <aside className="panel-col">
           <div className="tabs">
             <button className={`tab-btn ${tab === "machine" ? "active" : ""}`} onClick={() => setTab("machine")}>
-              <Sliders size={15} /> الماكينة
+              <Sliders size={15} /> الموضع والزاوية
             </button>
             <button className={`tab-btn ${tab === "board" ? "active" : ""}`} onClick={() => setTab("board")}>
               <Layers size={15} /> اللوحة
@@ -248,7 +391,7 @@ export default function App() {
               <Scissors size={15} /> الحفر
             </button>
             <button className={`tab-btn ${tab === "blocks" ? "active" : ""}`} onClick={() => setTab("blocks")}>
-              <Boxes size={15} /> بلوكات bCNC
+              <Boxes size={15} /> تعديل bCNC
             </button>
             <button className={`tab-btn ${tab === "grbl" ? "active" : ""}`} onClick={() => setTab("grbl")}>
               <Radio size={15} /> GRBL
@@ -258,15 +401,106 @@ export default function App() {
           <div className="panel-body">
             {!config ? (
               <div className="card" style={{ textAlign: "center", padding: 20 }}>
-                <p style={{ fontSize: 12, color: "#94a3b8" }}>ارفع ملف <code>.kicad_pcb</code> لتفعيل جميع إعدادات الضبط والـ bCNC.</p>
-                <button className="btn btn-primary" onClick={() => fileInputRef.current?.click()}>
-                  <Upload size={14} /> اختيار ملف KiCad
-                </button>
+                <p style={{ fontSize: 12, color: "#94a3b8" }}>ارفع ملف <code>.kicad_pcb</code> أو جرّب المثال الجاهز.</p>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <button className="btn btn-primary" onClick={() => fileInputRef.current?.click()}>
+                    <Upload size={14} /> اختيار ملف KiCad
+                  </button>
+                  <button className="btn btn-success" onClick={loadDemoBoard}>
+                    <Play size={14} /> تجربة بمثال جاهز
+                  </button>
+                </div>
               </div>
             ) : (
               <>
                 {tab === "machine" && (
                   <>
+                    {/* NEW v3.0: Board Placement, Angle & Mirror (FlatCAM + bCNC) */}
+                    <div className="card">
+                      <div className="card-title">
+                        <span>تحديد المكان وزاوية اللوحة (Placement & Angle)</span>
+                        <span dir="ltr" style={{ fontFamily: "monospace" }}>{pl.rotation_deg}°</span>
+                      </div>
+                      <div dir="ltr" style={{ display: "flex", gap: 4, marginBottom: 6 }}>
+                        {[0, 90, 180, 270].map((deg) => (
+                          <button
+                            key={deg}
+                            className={`btn btn-sm ${pl.rotation_deg === deg ? "btn-active" : ""}`}
+                            style={{ flex: 1 }}
+                            onClick={() => updatePlacement({ rotation_deg: deg })}
+                          >
+                            {deg}°
+                          </button>
+                        ))}
+                      </div>
+                      <div className="field-row">
+                        <label className="field">زاوية مخصصة (°)
+                          <input
+                            type="number"
+                            step="1"
+                            min={-360}
+                            max={360}
+                            value={pl.rotation_deg}
+                            onChange={(e) => updatePlacement({ rotation_deg: Number(e.target.value) || 0 }, false)}
+                          />
+                        </label>
+                        <div className="field" style={{ justifyContent: "flex-end", gap: 4 }}>
+                          <label style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11 }}>
+                            <input type="checkbox" checked={pl.mirror_x} onChange={(e) => updatePlacement({ mirror_x: e.target.checked })} />
+                            قلب أفقي (Mirror X)
+                          </label>
+                          <label style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11 }}>
+                            <input type="checkbox" checked={pl.mirror_y} onChange={(e) => updatePlacement({ mirror_y: e.target.checked })} />
+                            قلب عمودي (Mirror Y)
+                          </label>
+                        </div>
+                      </div>
+
+                      <div className="card-title" style={{ marginTop: 6 }}><span>نقطة تثبيت اللوحة على اللوح الخام (Anchor)</span></div>
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 4, marginBottom: 6 }}>
+                        {([
+                          ["top_right", "أعلى-يمين"],
+                          ["center_screws", "وسط البراغي"],
+                          ["top_left", "أعلى-يسار"],
+                          ["bottom_right", "أسفل-يمين"],
+                          ["custom", "موضع حر"],
+                          ["bottom_left", "أسفل-يسار"],
+                        ] as [PlacementAnchor, string][]).map(([val, lbl]) => (
+                          <button
+                            key={val}
+                            className={`btn btn-sm ${pl.anchor === val ? "btn-active" : ""}`}
+                            onClick={() => {
+                              if (val === "custom" && result) {
+                                updatePlacement({ anchor: "custom", custom_x_mm: result.plan.work_bbox[0], custom_y_mm: result.plan.work_bbox[1] });
+                                setCanvasMode("move_board");
+                              } else {
+                                updatePlacement({ anchor: val });
+                              }
+                            }}
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                      {pl.anchor === "custom" && (
+                        <div className="field-row">
+                          <label className="field">موضع X الأيسر (mm)
+                            <input type="number" step="1" value={pl.custom_x_mm} onChange={(e) => updatePlacement({ custom_x_mm: Number(e.target.value) }, false)} />
+                          </label>
+                          <label className="field">موضع Y السفلي (mm)
+                            <input type="number" step="1" value={pl.custom_y_mm} onChange={(e) => updatePlacement({ custom_y_mm: Number(e.target.value) }, false)} />
+                          </label>
+                        </div>
+                      )}
+                      <button
+                        className={`btn btn-sm ${canvasMode === "move_board" ? "btn-active" : ""}`}
+                        style={{ width: "100%", marginTop: 4 }}
+                        onClick={() => setCanvasMode(canvasMode === "move_board" ? "select_block" : "move_board")}
+                      >
+                        <Move size={13} /> {canvasMode === "move_board" ? "اسحب اللوحة بالماوس على الرسم الآن!" : "تحريك اللوحة بالماوس بحرية على الرسم"}
+                      </button>
+                    </div>
+
                     <div className="card">
                       <div className="card-title"><span>بروفايل الماكينة (Machine & WCS)</span></div>
                       <select
@@ -277,9 +511,7 @@ export default function App() {
                         }}
                         style={{ marginBottom: 8 }}
                       >
-                        {presets.map((p) => (
-                          <option key={p.name} value={p.name}>{p.name}</option>
-                        ))}
+                        {presets.map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}
                       </select>
                       <div className="field-row">
                         <label className="field">عرض اللوح X (mm)
@@ -304,15 +536,7 @@ export default function App() {
                           </select>
                         </label>
                       </div>
-                      <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, marginTop: 6 }}>
-                        <input
-                          type="checkbox"
-                          checked={config.offsets.auto_center_between_screws}
-                          onChange={(e) => updateConfig({ ...config, offsets: { ...config.offsets, auto_center_between_screws: e.target.checked } }, true)}
-                        />
-                        توسيط تلقائي بالمنتصف تماماً بين برغيي التثبيت
-                      </label>
-                      <div style={{ display: "flex", gap: 5, marginTop: 8 }}>
+                      <div style={{ display: "flex", gap: 5, marginTop: 6 }}>
                         <button
                           className="btn btn-sm"
                           style={{ flex: 1 }}
@@ -328,12 +552,8 @@ export default function App() {
                         >
                           <Save size={12} /> حفظ البروفايل
                         </button>
-                        <button className="btn btn-sm" onClick={handleExportProjectJson} title="تصدير .k2g.json">
-                          .k2g.json ↓
-                        </button>
-                        <button className="btn btn-sm" onClick={() => configImportRef.current?.click()} title="استيراد .k2g.json">
-                          <FolderOpen size={12} />
-                        </button>
+                        <button className="btn btn-sm" onClick={handleExportProjectJson}>.k2g.json ↓</button>
+                        <button className="btn btn-sm" onClick={() => configImportRef.current?.click()} title="استيراد .k2g.json"><FolderOpen size={12} /></button>
                         <input
                           ref={configImportRef}
                           type="file"
@@ -361,27 +581,21 @@ export default function App() {
                       </div>
                       <div dir="ltr" style={{ display: "flex", gap: 4, marginBottom: 6 }}>
                         {[-3, -1, -0.5, 0.5, 1, 3].map((d) => (
-                          <button key={d} className="btn btn-sm" style={{ flex: 1 }} onClick={() => nudgeOffset(d, 0)}>
-                            X{d > 0 ? `+${d}` : d}
-                          </button>
+                          <button key={d} className="btn btn-sm" style={{ flex: 1 }} onClick={() => nudgeOffset(d, 0)}>X{d > 0 ? `+${d}` : d}</button>
                         ))}
                       </div>
                       <div dir="ltr" style={{ display: "flex", gap: 4, marginBottom: 8 }}>
                         {[-1, -0.5, 0.5, 1].map((d) => (
-                          <button key={d} className="btn btn-sm" style={{ flex: 1 }} onClick={() => nudgeOffset(0, d)}>
-                            Y{d > 0 ? `+${d}` : d}
-                          </button>
+                          <button key={d} className="btn btn-sm" style={{ flex: 1 }} onClick={() => nudgeOffset(0, d)}>Y{d > 0 ? `+${d}` : d}</button>
                         ))}
                       </div>
                       <div className="card-title" style={{ marginTop: 6 }}>
-                        <span>إزاحة الوجه الثاني فقط بعد القلب (Face 2)</span>
+                        <span>إزاحة الوجه الثاني فقط (Face 2)</span>
                         <span dir="ltr" style={{ fontFamily: "monospace" }}>({config.offsets.face2_shift_x_mm}, {config.offsets.face2_shift_y_mm})</span>
                       </div>
                       <div dir="ltr" style={{ display: "flex", gap: 4 }}>
                         {[-1, -0.2, 0.2, 1].map((d) => (
-                          <button key={d} className="btn btn-sm" style={{ flex: 1 }} onClick={() => nudgeOffset(d, 0, true)}>
-                            F2 X{d > 0 ? `+${d}` : d}
-                          </button>
+                          <button key={d} className="btn btn-sm" style={{ flex: 1 }} onClick={() => nudgeOffset(d, 0, true)}>F2 X{d > 0 ? `+${d}` : d}</button>
                         ))}
                       </div>
                     </div>
@@ -403,42 +617,23 @@ export default function App() {
                           }}
                         />
                       </div>
-                      <p style={{ fontSize: 11, color: "#94a3b8", margin: "0 0 6px" }}>
-                        يعوض أي ميلان زاوي أو انحراف بعد قلب اللوحة أفقياً بدقة ميكرونية.
-                      </p>
                       {config.orient.enabled && config.orient.points.map((pt, idx) => (
                         <div key={idx} style={{ background: "#0b1325", padding: 6, borderRadius: 6, marginBottom: 6 }}>
-                          <div style={{ fontSize: 10, color: "#7dd3fc", marginBottom: 4 }}>نقطة مرجعية #{idx + 1} (المتوقع → الفعلي)</div>
+                          <div style={{ fontSize: 10, color: "#7dd3fc", marginBottom: 4 }}>نقطة مرجعية #{idx + 1}</div>
                           <div className="field-row">
                             <label className="field">Expected X
-                              <input type="number" step="0.1" value={pt.expected_x} onChange={(e) => {
-                                const pts = [...config.orient.points];
-                                pts[idx] = { ...pt, expected_x: Number(e.target.value) };
-                                updateConfig({ ...config, orient: { ...config.orient, points: pts } });
-                              }} />
+                              <input type="number" step="0.1" value={pt.expected_x} onChange={(e) => { const pts = [...config.orient.points]; pts[idx] = { ...pt, expected_x: Number(e.target.value) }; updateConfig({ ...config, orient: { ...config.orient, points: pts } }); }} />
                             </label>
                             <label className="field">Expected Y
-                              <input type="number" step="0.1" value={pt.expected_y} onChange={(e) => {
-                                const pts = [...config.orient.points];
-                                pts[idx] = { ...pt, expected_y: Number(e.target.value) };
-                                updateConfig({ ...config, orient: { ...config.orient, points: pts } });
-                              }} />
+                              <input type="number" step="0.1" value={pt.expected_y} onChange={(e) => { const pts = [...config.orient.points]; pts[idx] = { ...pt, expected_y: Number(e.target.value) }; updateConfig({ ...config, orient: { ...config.orient, points: pts } }); }} />
                             </label>
                           </div>
                           <div className="field-row">
                             <label className="field">Actual X
-                              <input type="number" step="0.1" value={pt.actual_x} onChange={(e) => {
-                                const pts = [...config.orient.points];
-                                pts[idx] = { ...pt, actual_x: Number(e.target.value) };
-                                updateConfig({ ...config, orient: { ...config.orient, points: pts } });
-                              }} />
+                              <input type="number" step="0.1" value={pt.actual_x} onChange={(e) => { const pts = [...config.orient.points]; pts[idx] = { ...pt, actual_x: Number(e.target.value) }; updateConfig({ ...config, orient: { ...config.orient, points: pts } }); }} />
                             </label>
                             <label className="field">Actual Y
-                              <input type="number" step="0.1" value={pt.actual_y} onChange={(e) => {
-                                const pts = [...config.orient.points];
-                                pts[idx] = { ...pt, actual_y: Number(e.target.value) };
-                                updateConfig({ ...config, orient: { ...config.orient, points: pts } });
-                              }} />
+                              <input type="number" step="0.1" value={pt.actual_y} onChange={(e) => { const pts = [...config.orient.points]; pts[idx] = { ...pt, actual_y: Number(e.target.value) }; updateConfig({ ...config, orient: { ...config.orient, points: pts } }); }} />
                             </label>
                           </div>
                         </div>
@@ -470,7 +665,7 @@ export default function App() {
 
                     <div className="card">
                       <div className="card-title">
-                        <span>ترقية اللوحة للـ CNC تلقائياً</span>
+                        <span>ترقية اللوحة وقواعد البادات (قابلة للتعديل)</span>
                         <input type="checkbox" checked={config.upgrade.enabled} onChange={(e) => updateConfig({ ...config, upgrade: { ...config.upgrade, enabled: e.target.checked } })} />
                       </div>
                       <div className="field-row">
@@ -485,30 +680,11 @@ export default function App() {
                           <input type="number" step="0.05" value={config.upgrade.zone_clearance_mm} onChange={(e) => updateConfig({ ...config, upgrade: { ...config.upgrade, zone_clearance_mm: Number(e.target.value) } })} />
                         </label>
                       </div>
-                      {result && (
-                        <div style={{ fontSize: 11, color: "#4ade80", marginTop: 4 }}>
-                          تمت ترقية {result.upgrade_stats.pads_upgraded} باد و {result.upgrade_stats.zones_upgraded} منطقة نحاس بدون تعديل الملف الأصلي.
-                        </div>
-                      )}
 
-                      <div style={{ marginTop: 10, borderTop: "1px solid #1e293b", paddingTop: 8 }}>
+                      <div style={{ marginTop: 8, borderTop: "1px solid #1e293b", paddingTop: 8 }}>
                         <div className="card-title">
-                          <span>قواعد تكبير البادات (قابلة للتعديل)</span>
-                          <button
-                            className="btn btn-sm"
-                            onClick={() =>
-                              updateConfig({
-                                ...config,
-                                upgrade: {
-                                  ...config.upgrade,
-                                  pad_rules: [
-                                    ...config.upgrade.pad_rules,
-                                    { name: "Custom Rule", match_pattern: "U\\d+", pad_w_mm: 2.0, pad_h_mm: 2.0, drill_mm: 1.0 },
-                                  ],
-                                },
-                              })
-                            }
-                          >
+                          <span>قواعد تكبير البادات</span>
+                          <button className="btn btn-sm" onClick={() => updateConfig({ ...config, upgrade: { ...config.upgrade, pad_rules: [...config.upgrade.pad_rules, { name: "Custom Rule", match_pattern: "U\\d+", pad_w_mm: 2.0, pad_h_mm: 2.0, drill_mm: 1.0 }] } })}>
                             <Plus size={11} /> قاعدة
                           </button>
                         </div>
@@ -516,54 +692,40 @@ export default function App() {
                           {config.upgrade.pad_rules.map((rule, rIdx) => (
                             <div key={rIdx} style={{ background: "#0b1325", padding: 6, borderRadius: 6, border: "1px solid #1e293b" }}>
                               <div style={{ display: "flex", gap: 4, marginBottom: 4 }}>
-                                <input
-                                  type="text"
-                                  value={rule.name}
-                                  onChange={(e) => {
-                                    const rules = [...config.upgrade.pad_rules];
-                                    rules[rIdx] = { ...rule, name: e.target.value };
-                                    updateConfig({ ...config, upgrade: { ...config.upgrade, pad_rules: rules } });
-                                  }}
-                                />
-                                <button
-                                  className="btn btn-sm"
-                                  onClick={() =>
-                                    updateConfig({
-                                      ...config,
-                                      upgrade: { ...config.upgrade, pad_rules: config.upgrade.pad_rules.filter((_, i) => i !== rIdx) },
-                                    })
-                                  }
-                                >
-                                  <Trash2 size={11} />
-                                </button>
+                                <input type="text" value={rule.name} onChange={(e) => { const rules = [...config.upgrade.pad_rules]; rules[rIdx] = { ...rule, name: e.target.value }; updateConfig({ ...config, upgrade: { ...config.upgrade, pad_rules: rules } }); }} />
+                                <button className="btn btn-sm" onClick={() => updateConfig({ ...config, upgrade: { ...config.upgrade, pad_rules: config.upgrade.pad_rules.filter((_, i) => i !== rIdx) } })}><Trash2 size={11} /></button>
                               </div>
                               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 4 }}>
-                                <label className="field">W (mm)
-                                  <input type="number" step="0.1" value={rule.pad_w_mm} onChange={(e) => {
-                                    const rules = [...config.upgrade.pad_rules];
-                                    rules[rIdx] = { ...rule, pad_w_mm: Number(e.target.value) };
-                                    updateConfig({ ...config, upgrade: { ...config.upgrade, pad_rules: rules } });
-                                  }} />
-                                </label>
-                                <label className="field">H (mm)
-                                  <input type="number" step="0.1" value={rule.pad_h_mm} onChange={(e) => {
-                                    const rules = [...config.upgrade.pad_rules];
-                                    rules[rIdx] = { ...rule, pad_h_mm: Number(e.target.value) };
-                                    updateConfig({ ...config, upgrade: { ...config.upgrade, pad_rules: rules } });
-                                  }} />
-                                </label>
-                                <label className="field">Drill
-                                  <input type="number" step="0.05" value={rule.drill_mm} onChange={(e) => {
-                                    const rules = [...config.upgrade.pad_rules];
-                                    rules[rIdx] = { ...rule, drill_mm: Number(e.target.value) };
-                                    updateConfig({ ...config, upgrade: { ...config.upgrade, pad_rules: rules } });
-                                  }} />
-                                </label>
+                                <label className="field">W<input type="number" step="0.1" value={rule.pad_w_mm} onChange={(e) => { const rules = [...config.upgrade.pad_rules]; rules[rIdx] = { ...rule, pad_w_mm: Number(e.target.value) }; updateConfig({ ...config, upgrade: { ...config.upgrade, pad_rules: rules } }); }} /></label>
+                                <label className="field">H<input type="number" step="0.1" value={rule.pad_h_mm} onChange={(e) => { const rules = [...config.upgrade.pad_rules]; rules[rIdx] = { ...rule, pad_h_mm: Number(e.target.value) }; updateConfig({ ...config, upgrade: { ...config.upgrade, pad_rules: rules } }); }} /></label>
+                                <label className="field">Drill<input type="number" step="0.05" value={rule.drill_mm} onChange={(e) => { const rules = [...config.upgrade.pad_rules]; rules[rIdx] = { ...rule, drill_mm: Number(e.target.value) }; updateConfig({ ...config, upgrade: { ...config.upgrade, pad_rules: rules } }); }} /></label>
                               </div>
                             </div>
                           ))}
                         </div>
                       </div>
+                    </div>
+
+                    <div className="card">
+                      <div className="card-title"><span>تعديل وحذف الثقوب يدوياً (Drill Editor)</span></div>
+                      <div className="field-row">
+                        <label className="field">قطر الثقب المضاف (mm)
+                          <input type="number" step="0.1" value={customDrillDia} onChange={(e) => setCustomDrillDia(Number(e.target.value) || 1.0)} />
+                        </label>
+                        <div className="field" style={{ justifyContent: "flex-end" }}>
+                          <button className={`btn btn-sm ${canvasMode === "edit_drills" ? "btn-active" : ""}`} onClick={() => setCanvasMode(canvasMode === "edit_drills" ? "select_block" : "edit_drills")}>
+                            {canvasMode === "edit_drills" ? "نشط: انقر لحذف / Ctrl+Click لإضافة" : "تفعيل تعديل الثقوب على الرسم"}
+                          </button>
+                        </div>
+                      </div>
+                      {(drillEdits.deleted_indices.length > 0 || drillEdits.added_drills.length > 0) && (
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11, color: "#fbbf24" }}>
+                          <span>محذوف: {drillEdits.deleted_indices.length} | مضاف: {drillEdits.added_drills.length}</span>
+                          <button className="btn btn-sm" onClick={() => updateConfig({ ...config, staging: { ...config.staging, drill_edits: { deleted_indices: [], added_drills: [], diameter_overrides: {} } } }, true)}>
+                            استعادة الثقوب
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </>
                 )}
@@ -571,7 +733,7 @@ export default function App() {
                 {tab === "milling" && (
                   <>
                     <div className="card">
-                      <div className="card-title"><span>حاسبة ريشة V-Bit والعزل متعدد التمريرات (FlatCAM)</span></div>
+                      <div className="card-title"><span>حاسبة ريشة V-Bit والعزل متعدد التمريرات</span></div>
                       <div className="field-row">
                         <label className="field">زاوية V-Bit (°)
                           <input type="number" step="5" value={config.milling.vbit_angle_deg ?? 30} onChange={(e) => updateConfig({ ...config, milling: { ...config.milling, vbit_angle_deg: Number(e.target.value) } })} />
@@ -584,7 +746,7 @@ export default function App() {
                         <label className="field">عدد التمريرات (Passes)
                           <input type="number" min={1} max={5} value={config.milling.passes ?? 1} onChange={(e) => updateConfig({ ...config, milling: { ...config.milling, passes: Math.max(1, Math.min(5, Number(e.target.value))) } })} />
                         </label>
-                        <label className="field">تداخل التمريرات Overlap %
+                        <label className="field">تداخل Overlap %
                           <input type="number" min={0} max={70} step={5} value={config.milling.overlap_pct ?? 20} onChange={(e) => updateConfig({ ...config, milling: { ...config.milling, overlap_pct: Number(e.target.value) } })} />
                         </label>
                       </div>
@@ -596,27 +758,16 @@ export default function App() {
                         })()}
                       </div>
                       <div className="field-row">
-                        <label className="field">نمط العزل
-                          <select value={config.milling.mode} onChange={(e) => updateConfig({ ...config, milling: { ...config.milling, mode: e.target.value as any } })}>
-                            <option value="isolation">عزل قياسي (Isolation)</option>
-                            <option value="voronoi">Voronoi سريع (bCNC/pcb2gcode)</option>
-                          </select>
-                        </label>
                         <label className="field">عمق الحفر Z (mm)
                           <input type="number" step="0.01" value={config.milling.z_work_mm} onChange={(e) => updateConfig({ ...config, milling: { ...config.milling, z_work_mm: Number(e.target.value) } })} />
                         </label>
-                      </div>
-                      <div className="field-row">
                         <label className="field">نسخة DeepCut (mm)
                           <input type="number" step="0.01" value={config.milling.deepcut_z_mm} onChange={(e) => updateConfig({ ...config, milling: { ...config.milling, deepcut_z_mm: Number(e.target.value) } })} />
-                        </label>
-                        <label className="field">عرض العزل (mm)
-                          <input type="number" step="0.05" value={config.milling.isolation_width_mm} onChange={(e) => updateConfig({ ...config, milling: { ...config.milling, isolation_width_mm: Number(e.target.value) } })} />
                         </label>
                       </div>
                       <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
                         <input type="checkbox" checked={config.milling.optimize_tsp} onChange={(e) => updateConfig({ ...config, milling: { ...config.milling, optimize_tsp: e.target.checked } })} />
-                        تحسين ترتيب المسارات تلقائياً (bCNC TSP Shortest Path)
+                        تحسين ترتيب المسارات تلقائياً (bCNC TSP)
                       </label>
                     </div>
 
@@ -650,50 +801,79 @@ export default function App() {
                 {tab === "blocks" && (
                   <>
                     <div className="card">
-                      <div className="card-title"><span>إصلاح مسار واحد / استئناف (bCNC Blocks)</span></div>
-                      <p style={{ fontSize: 11, color: "#94a3b8", margin: "0 0 8px" }}>
-                        اضغط على أي مسار بالرسم أو القائمة لتحديده، ثم صدّر له ملف إصلاح بعمق أعمق أو ملف استئناف!
+                      <div className="card-title">
+                        <span>أدوات تعديل وحذف البلوكات (bCNC Editor)</span>
+                        <span className="badge badge-info">{selectedBlockIds.length} محدد</span>
+                      </div>
+                      <p style={{ fontSize: 11, color: "#94a3b8", margin: "0 0 6px" }}>
+                        اسحب مربعاً على الرسم لتحديد عدة مسارات، أو اضغط Delete لحذفها مباشرة!
                       </p>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5, marginBottom: 6 }}>
+                        <button className="btn btn-danger btn-sm" disabled={selectedBlockIds.length === 0} onClick={handleDeleteSelectedBlocks}>
+                          <Trash2 size={12} /> حذف المحدد
+                        </button>
+                        <button
+                          className="btn btn-sm"
+                          disabled={deletedBlockCount === 0}
+                          onClick={() => {
+                            const tfs = { ...(config.staging.block_transforms || {}) };
+                            for (const k of Object.keys(tfs)) tfs[Number(k)] = { ...tfs[Number(k)], deleted: false };
+                            updateConfig({ ...config, staging: { ...config.staging, block_transforms: tfs } }, true);
+                            notify("تمت استعادة جميع المسارات المحذوفة");
+                          }}
+                        >
+                          استعادة ({deletedBlockCount})
+                        </button>
+                        <button
+                          className="btn btn-sm"
+                          disabled={selectedBlockIds.length === 0}
+                          onClick={() => transformSelectedBlocks((c) => ({ ...c, inverted: !c.inverted }), "تم عكس اتجاه الحفر (CW ↔ CCW)")}
+                        >
+                          <FlipHorizontal2 size={12} /> عكس الاتجاه
+                        </button>
+                        <button
+                          className="btn btn-sm"
+                          disabled={selectedBlockIds.length === 0}
+                          onClick={() => transformSelectedBlocks((c) => ({ ...c, rotate_deg: (c.rotate_deg + 15) % 360 }), "تم تدوير البلوك +15°")}
+                        >
+                          <RotateCw size={12} /> تدوير +15°
+                        </button>
+                      </div>
+                      <div dir="ltr" style={{ display: "flex", gap: 4, marginBottom: 8 }}>
+                        <button className="btn btn-sm" style={{ flex: 1 }} disabled={selectedBlockIds.length === 0} onClick={() => transformSelectedBlocks((c) => ({ ...c, dx: Number((c.dx - 0.5).toFixed(2)) }), "تحريك البلوك X-0.5")}>X-0.5</button>
+                        <button className="btn btn-sm" style={{ flex: 1 }} disabled={selectedBlockIds.length === 0} onClick={() => transformSelectedBlocks((c) => ({ ...c, dx: Number((c.dx + 0.5).toFixed(2)) }), "تحريك البلوك X+0.5")}>X+0.5</button>
+                        <button className="btn btn-sm" style={{ flex: 1 }} disabled={selectedBlockIds.length === 0} onClick={() => transformSelectedBlocks((c) => ({ ...c, dy: Number((c.dy - 0.5).toFixed(2)) }), "تحريك البلوك Y-0.5")}>Y-0.5</button>
+                        <button className="btn btn-sm" style={{ flex: 1 }} disabled={selectedBlockIds.length === 0} onClick={() => transformSelectedBlocks((c) => ({ ...c, dy: Number((c.dy + 0.5).toFixed(2)) }), "تحريك البلوك Y+0.5")}>Y+0.5</button>
+                      </div>
                       <div className="field-row">
                         <label className="field">عمق الإصلاح (mm)
                           <input type="number" step="0.01" value={repairDepth} onChange={(e) => setRepairDepth(Number(e.target.value))} />
                         </label>
                         <div className="field" style={{ justifyContent: "flex-end" }}>
                           <button className="btn btn-warn btn-sm" disabled={selectedBlockIds.length === 0} onClick={() => handleExportRepair("selected")}>
-                            <Wrench size={12} /> إصلاح المحدد ({selectedBlockIds.length})
+                            <Wrench size={12} /> إصلاح ({selectedBlockIds.length})
                           </button>
                         </div>
                       </div>
-                      <button
-                        className="btn btn-primary btn-sm"
-                        style={{ width: "100%", marginTop: 4 }}
-                        disabled={selectedBlockIds.length === 0}
-                        onClick={() => handleExportRepair("resume")}
-                      >
+                      <button className="btn btn-primary btn-sm" style={{ width: "100%", marginTop: 4 }} disabled={selectedBlockIds.length === 0} onClick={() => handleExportRepair("resume")}>
                         <Play size={12} /> توليد ملف استئناف من البلوك #{selectedBlockIds[0] ?? 0}
                       </button>
                     </div>
 
-                    <div className="card" style={{ flex: 1, display: "flex", flexDirection: "column", minHeight: 180 }}>
+                    <div className="card" style={{ flex: 1, display: "flex", flexDirection: "column", minHeight: 160 }}>
                       <div className="card-title">
-                        <span>قائمة البلوكات ({activeBlocks.length})</span>
-                        {selectedBlockIds.length > 0 && (
-                          <button className="btn btn-sm" onClick={() => setSelectedBlockIds([])}>إلغاء التحديد</button>
-                        )}
+                        <span>البلوكات ({activeBlocks.filter((b) => !b.deleted).length})</span>
+                        {selectedBlockIds.length > 0 && <button className="btn btn-sm" onClick={() => setSelectedBlockIds([])}>إلغاء</button>}
                       </div>
-                      <div style={{ display: "flex", flexDirection: "column", gap: 4, overflowY: "auto", maxHeight: 280 }}>
-                        {activeBlocks.map((b) => {
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4, overflowY: "auto", maxHeight: 240 }}>
+                        {activeBlocks.filter((b) => !b.deleted).map((b) => {
                           const disabled = config.staging.disabled_block_ids.includes(b.id);
                           const selected = selectedBlockIds.includes(b.id);
                           return (
                             <div
                               key={b.id}
                               className={`block-item ${selected ? "selected" : ""}`}
-                              onClick={() =>
-                                setSelectedBlockIds((prev) =>
-                                  prev.includes(b.id) ? prev.filter((id) => id !== b.id) : [...prev, b.id]
-                                )
-                              }
+                              onClick={() => setSelectedBlockIds((prev) => (prev.includes(b.id) ? prev.filter((id) => id !== b.id) : [...prev, b.id]))}
                             >
                               <label style={{ display: "flex", alignItems: "center", gap: 6 }} onClick={(e) => e.stopPropagation()}>
                                 <input
@@ -706,9 +886,12 @@ export default function App() {
                                     updateConfig({ ...config, staging: { ...config.staging, disabled_block_ids: nextDisabled } }, true);
                                   }}
                                 />
-                                <span>{b.name}</span>
+                                <span dir="ltr">{b.name}{b.inverted ? " ↺" : ""}</span>
                               </label>
-                              <span style={{ color: "#64748b", fontFamily: "monospace" }}>{b.points.length} pts</span>
+                              <div style={{ display: "flex", gap: 2 }} onClick={(e) => e.stopPropagation()}>
+                                <button className="btn btn-sm" style={{ padding: "1px 4px" }} onClick={() => reorderBlock(b.id, -1)}><ArrowUp size={10} /></button>
+                                <button className="btn btn-sm" style={{ padding: "1px 4px" }} onClick={() => reorderBlock(b.id, 1)}><ArrowDown size={10} /></button>
+                              </div>
                             </div>
                           );
                         })}
@@ -731,14 +914,9 @@ export default function App() {
                 )}
 
                 {tab !== "grbl" && (
-                  <button
-                    className="btn btn-primary"
-                    style={{ width: "100%", padding: 10 }}
-                    disabled={loading || !projectId}
-                    onClick={() => projectId && runGenerate(projectId, config)}
-                  >
-                    <RefreshCw size={15} className={loading ? "spin" : ""} />
-                    {loading ? "جاري التوليد والتحقق..." : "تحديث وتوليد G-Code الآن"}
+                  <button className="btn btn-primary" style={{ width: "100%", padding: 10 }} disabled={loading || !projectId} onClick={() => projectId && runGenerate(projectId, config)}>
+                    <RefreshCw size={15} />
+                    {loading ? "جاري التوليد..." : "تحديث وتوليد G-Code الآن"}
                   </button>
                 )}
               </>
@@ -746,67 +924,42 @@ export default function App() {
           </div>
         </aside>
 
-        {/* Center Interactive 2D Canvas */}
+        {/* Center Interactive v3.0 Pro Canvas */}
         <main className="canvas-stage">
           <div className="canvas-toolbar">
             <button className="btn btn-primary btn-sm" onClick={() => fileInputRef.current?.click()}>
               <Upload size={13} /> فتح .kicad_pcb
             </button>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".kicad_pcb"
-              hidden
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) handleFile(f);
-              }}
-            />
+            <input ref={fileInputRef} type="file" accept=".kicad_pcb" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) handleFile(f); }} />
 
-            <button className={`btn btn-sm ${activeFace === "face1" ? "btn-active" : ""}`} onClick={() => { setActiveFace("face1"); setScrubIndex(null); }}>
-              Face 1 (سفلي)
-            </button>
-            <button className={`btn btn-sm ${activeFace === "face2" ? "btn-active" : ""}`} onClick={() => { setActiveFace("face2"); setScrubIndex(null); }}>
-              Face 2 (علوي مقلوب)
-            </button>
-            <button className={`btn btn-sm ${showDrills ? "btn-active" : ""}`} onClick={() => setShowDrills((v) => !v)}>
-              الثقوب
-            </button>
-            <button className={`btn btn-sm ${showCutout ? "btn-active" : ""}`} onClick={() => setShowCutout((v) => !v)}>
-              إطار القص
-            </button>
-            {heightmap && (
-              <button className={`btn btn-sm ${showHeatmap ? "btn-active" : ""}`} onClick={() => setShowHeatmap((v) => !v)}>
-                خريطة Z (Heatmap)
+            <button className={`btn btn-sm ${activeFace === "face1" ? "btn-active" : ""}`} onClick={() => { setActiveFace("face1"); setScrubIndex(null); }}>Face 1</button>
+            <button className={`btn btn-sm ${activeFace === "face2" ? "btn-active" : ""}`} onClick={() => { setActiveFace("face2"); setScrubIndex(null); }}>Face 2</button>
+            <button className={`btn btn-sm ${showCopperView ? "btn-active" : ""}`} onClick={() => setShowCopperView((v) => !v)}><Eye size={12} /> نحاس واقعي</button>
+            <button className={`btn btn-sm ${showRapids ? "btn-active" : ""}`} onClick={() => setShowRapids((v) => !v)}>مسار G0</button>
+            <button className={`btn btn-sm ${showDrills ? "btn-active" : ""}`} onClick={() => setShowDrills((v) => !v)}>ثقوب</button>
+            <button className={`btn btn-sm ${showCutout ? "btn-active" : ""}`} onClick={() => setShowCutout((v) => !v)}>قص</button>
+            {clearanceProblems.length > 0 && (
+              <button className={`btn btn-sm ${showProblems ? "btn-danger" : ""}`} onClick={() => setShowProblems((v) => !v)}>
+                <AlertOctagon size={12} /> فحص تماس ({clearanceProblems.length})
               </button>
             )}
+            {heightmap && (
+              <button className={`btn btn-sm ${showHeatmap ? "btn-active" : ""}`} onClick={() => setShowHeatmap((v) => !v)}>خريطة Z</button>
+            )}
 
-            <span style={{ width: 1, height: 18, background: "#334155", margin: "0 4px" }} />
+            <span style={{ width: 1, height: 18, background: "#334155", margin: "0 2px" }} />
 
-            <button className={`btn btn-sm ${canvasMode === "select_block" ? "btn-active" : ""}`} onClick={() => setCanvasMode("select_block")}>
-              تحديد بلوك (bCNC)
-            </button>
-            <button className={`btn btn-sm ${canvasMode === "pick_test_hole" ? "btn-active" : ""}`} onClick={() => setCanvasMode("pick_test_hole")}>
-              <Crosshair size={13} /> اختيار ثقب Stage_00
-            </button>
-            <button className={`btn btn-sm ${canvasMode === "add_tab" ? "btn-active" : ""}`} onClick={() => setCanvasMode("add_tab")}>
-              + إضافة جسر Tab
-            </button>
+            <button className={`btn btn-sm ${canvasMode === "select_block" ? "btn-active" : ""}`} onClick={() => setCanvasMode("select_block")}>مربع تحديد</button>
+            <button className={`btn btn-sm ${canvasMode === "move_board" ? "btn-active" : ""}`} onClick={() => setCanvasMode("move_board")}><Move size={12} /> تحريك اللوحة</button>
+            <button className={`btn btn-sm ${canvasMode === "ruler" ? "btn-active" : ""}`} onClick={() => setCanvasMode("ruler")}><Ruler size={12} /> مسطرة</button>
+            <button className={`btn btn-sm ${canvasMode === "edit_drills" ? "btn-active" : ""}`} onClick={() => setCanvasMode("edit_drills")}>حذف/تعديل ثقب</button>
+            <button className={`btn btn-sm ${canvasMode === "pick_test_hole" ? "btn-active" : ""}`} onClick={() => setCanvasMode("pick_test_hole")}><Crosshair size={12} /> Stage_00</button>
+            <button className={`btn btn-sm ${canvasMode === "add_tab" ? "btn-active" : ""}`} onClick={() => setCanvasMode("add_tab")}>± جسر Tab</button>
 
             {activeBlocks.length > 0 && (
-              <div style={{ display: "flex", alignItems: "center", gap: 6, marginInlineStart: "auto", fontSize: 11 }}>
-                <span>محاكاة المسار:</span>
-                <input
-                  type="range"
-                  min={0}
-                  max={activeBlocks.length - 1}
-                  value={scrubIndex ?? activeBlocks.length - 1}
-                  onChange={(e) => setScrubIndex(Number(e.target.value))}
-                  style={{ width: 110 }}
-                />
-                {scrubIndex !== null && (
-                  <button className="btn btn-sm" onClick={() => setScrubIndex(null)}>الكل</button>
-                )}
+              <div style={{ display: "flex", alignItems: "center", gap: 5, marginInlineStart: "auto", fontSize: 11 }}>
+                <input type="range" min={0} max={activeBlocks.length - 1} value={scrubIndex ?? activeBlocks.length - 1} onChange={(e) => setScrubIndex(Number(e.target.value))} style={{ width: 90 }} />
+                {scrubIndex !== null && <button className="btn btn-sm" onClick={() => setScrubIndex(null)}>الكل</button>}
               </div>
             )}
           </div>
@@ -815,26 +968,15 @@ export default function App() {
             <div
               className="dropzone"
               onDragOver={(e) => e.preventDefault()}
-              onDrop={(e) => {
-                e.preventDefault();
-                const f = e.dataTransfer.files[0];
-                if (f) handleFile(f);
-              }}
+              onDrop={(e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) handleFile(f); }}
               onClick={() => fileInputRef.current?.click()}
             >
               <Upload size={42} color="#38bdf8" />
               <h3 style={{ margin: 0 }}>اسحب ملف KiCad (`.kicad_pcb`) وأفلته هنا</h3>
               <p style={{ margin: 0, color: "#94a3b8", fontSize: 13 }}>
-                تحويل مباشر للـ G-Code مع التوسيط بين البرغيين، حماية مسارات المحيط (+3.3V)، بلوكات bCNC، ومراحل التثقيب!
+                تحكم كامل بالموضع والزاوية، تحريك بالماوس، مربع تحديد وحذف/تعديل، مسطرة قياس، فاحص تماس، وبلوكات bCNC!
               </p>
-              <button
-                className="btn btn-success"
-                style={{ marginTop: 8 }}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  loadDemoBoard();
-                }}
-              >
+              <button className="btn btn-success" style={{ marginTop: 8 }} onClick={(e) => { e.stopPropagation(); loadDemoBoard(); }}>
                 <Play size={14} /> تجربة فورية بمثال جاهز (Demo Board)
               </button>
             </div>
@@ -845,61 +987,67 @@ export default function App() {
               face1Blocks={result?.preview.face1_blocks ?? []}
               face2Blocks={result?.preview.face2_blocks ?? []}
               drillPoints={result?.preview.drill_points_face1 ?? []}
+              padOverlays={activePads}
+              copperTracks={activeTracks}
+              clearanceProblems={clearanceProblems}
               heightmap={heightmap}
               showHeatmap={showHeatmap}
+              showCopperView={showCopperView}
+              showRapids={showRapids}
+              showProblems={showProblems}
               activeFace={activeFace}
               showDrills={showDrills}
               showCutout={showCutout}
               mode={canvasMode}
               selectedBlockIds={selectedBlockIds}
               scrubIndex={scrubIndex}
-              onToggleBlockSelect={(id) =>
-                setSelectedBlockIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
-              }
+              onSelectBlocks={setSelectedBlockIds}
+              onToggleBlockSelect={(id) => setSelectedBlockIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))}
+              onMoveBoardCustomXY={(nx, ny) => updatePlacement({ anchor: "custom", custom_x_mm: nx, custom_y_mm: ny }, true, false)}
+              onToggleDeleteDrill={(padIdx) => {
+                const cur = config.staging.drill_edits || { deleted_indices: [], added_drills: [], diameter_overrides: {} };
+                const exists = cur.deleted_indices.includes(padIdx);
+                const nextDel = exists ? cur.deleted_indices.filter((x) => x !== padIdx) : [...cur.deleted_indices, padIdx];
+                updateConfig({ ...config, staging: { ...config.staging, drill_edits: { ...cur, deleted_indices: nextDel } } }, true);
+                notify(exists ? `تمت استعادة الثقب #${padIdx}` : `تم حذف الثقب #${padIdx} من ملفات التثقيب`);
+              }}
+              onAddCustomDrill={(x, y) => {
+                const cur = config.staging.drill_edits || { deleted_indices: [], added_drills: [], diameter_overrides: {} };
+                const added = [...cur.added_drills, { id: `cd_${Date.now()}`, x, y, drill_mm: customDrillDia }];
+                updateConfig({ ...config, staging: { ...config.staging, drill_edits: { ...cur, added_drills: added } } }, true);
+                notify(`تمت إضافة ثقب مخصص ${customDrillDia}mm عند (${x}, ${y})`);
+              }}
               onPickTestHole={(xy) => {
                 updateConfig({ ...config, staging: { ...config.staging, test_hole_xy: xy } }, true);
                 notify(`تم تعيين ثقب اختبار Stage_00 عند (${xy[0].toFixed(2)}, ${xy[1].toFixed(2)})`);
               }}
               onAddCustomTab={(newTab: CustomTab) => {
-                updateConfig(
-                  { ...config, cutout: { ...config.cutout, custom_tabs: [...config.cutout.custom_tabs, newTab] } },
-                  true
-                );
+                updateConfig({ ...config, cutout: { ...config.cutout, custom_tabs: [...config.cutout.custom_tabs, newTab] } }, true);
                 notify(`تمت إضافة جسر تثبيت Tab على حافة ${newTab.edge}`);
+              }}
+              onDeleteCustomTab={(tabIdx) => {
+                updateConfig({ ...config, cutout: { ...config.cutout, custom_tabs: config.cutout.custom_tabs.filter((_, i) => i !== tabIdx) } }, true);
+                notify("تم حذف جسر التثبيت Tab");
               }}
             />
           )}
 
           {toast && (
-            <div
-              style={{
-                position: "absolute",
-                top: 56,
-                right: 16,
-                background: "#0284c7",
-                color: "#fff",
-                padding: "8px 14px",
-                borderRadius: 8,
-                fontSize: 12,
-                fontWeight: 700,
-                boxShadow: "0 6px 20px rgba(0,0,0,0.4)",
-              }}
-            >
+            <div style={{ position: "absolute", top: 56, right: 16, background: "#0284c7", color: "#fff", padding: "8px 14px", borderRadius: 8, fontSize: 12, fontWeight: 700, boxShadow: "0 6px 20px rgba(0,0,0,0.4)" }}>
               {toast}
             </div>
           )}
         </main>
 
-        {/* Right Info & Generated Files Column */}
+        {/* Right Info, Problem Finder & Clickable Files */}
         <aside className="right-col">
           <div className="card">
             <div className="card-title"><span>ملخص اللوحة والإحداثيات</span></div>
             {board && result ? (
               <div dir="ltr" style={{ fontSize: 11, display: "flex", flexDirection: "column", gap: 4, fontFamily: "monospace", textAlign: "left" }}>
                 <div>File: <b>{board.file_name}</b></div>
-                <div>Size: {board.width_mm.toFixed(2)} x {board.height_mm.toFixed(2)} mm</div>
+                <div>Size: {board.width_mm.toFixed(2)} x {board.height_mm.toFixed(2)} mm | Rot: {pl.rotation_deg}°</div>
                 <div>Flip Axis: X = {result.plan.flip_axis_x.toFixed(2)} mm</div>
-                <div>Centerline: Y = {result.plan.centerline_y.toFixed(2)} mm</div>
                 <div>X Bounds: [{result.plan.work_bbox[0].toFixed(2)}, {result.plan.work_bbox[2].toFixed(2)}]</div>
                 <div>Y Bounds: [{result.plan.work_bbox[1].toFixed(2)}, {result.plan.work_bbox[3].toFixed(2)}]</div>
                 <div>Drills: {result.preview.drill_points_face1.length} holes</div>
@@ -912,9 +1060,9 @@ export default function App() {
 
           {result && result.preflight.issues.length > 0 && (
             <div className="card" style={{ borderColor: "#991b1b" }}>
-              <div className="card-title" style={{ color: "#f87171" }}><span>تنبيهات فحص الأمان</span></div>
+              <div className="card-title" style={{ color: "#f87171" }}><span>فاحص الأمان والتماس ({result.preflight.issues.length})</span></div>
               {result.preflight.issues.map((iss, i) => (
-                <div key={i} dir="ltr" style={{ fontSize: 11, color: "#fca5a5", marginBottom: 4, textAlign: "left" }}>
+                <div key={i} dir="ltr" style={{ fontSize: 11, color: iss.severity === "error" ? "#fca5a5" : "#fde047", marginBottom: 4, textAlign: "left" }}>
                   • [{iss.code}] {iss.message}
                 </div>
               ))}

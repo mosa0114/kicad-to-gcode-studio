@@ -1,18 +1,29 @@
 /**
- * 100% Standalone Browser CAM Engine (runs natively on GitHub Pages with ZERO server!)
- * Uses polygon-clipping boolean union to compute exact CNC V-bit isolation contours,
- * double-sided screw centering, panelization, bCNC Blocks/TSP/Orient/Autolevel, and JSZip export.
+ * KiCad-to-GCode Studio v3.0 — Standalone Browser CAM Engine (bCNC + FlatCAM + PCB TraceMill parity)
+ * Features:
+ * - Direct KiCad 8/9/10/11 S-Expression parsing
+ * - Board Rotation (0..360 deg), Mirror X/Y, 6-Anchor Snap & Free (X,Y) Placement
+ * - Multi-Pass Boolean Union Isolation Routing + V-Bit Effective Width math
+ * - bCNC Block Transforms (Delete, Move, Rotate, Invert CW/CCW, Manual Reorder, TSP)
+ * - Interactive Drill Hole Editor (Delete, Add Custom, Override Diameter)
+ * - PCB TraceMill Problem Finder (Inter-Net Clearance Audit) & Realistic Copper Overlays
+ * - bCNC 2-Point Orient & Bilinear Z-Autoleveling + JSZip Export
  */
 import polygonClipping from "polygon-clipping";
 import JSZip from "jszip";
 import type {
+  BlockTransform,
+  ClearanceProblem,
   CoordinatePlan,
+  CopperTrackOverlay,
   GenerateResponse,
   HeightMapGrid,
   JobConfig,
   MachineProfile,
   OrientConfig,
+  PadOverlay,
   ParsedBoard,
+  PlacementConfig,
   PreflightIssue,
   PreflightReport,
   PreviewBlock,
@@ -33,6 +44,17 @@ export interface BrowserProject {
   face1Blocks: PreviewBlock[];
   face2Blocks: PreviewBlock[];
   lastResponse: GenerateResponse | null;
+}
+
+export function defaultPlacement(): PlacementConfig {
+  return {
+    rotation_deg: 0,
+    mirror_x: false,
+    mirror_y: false,
+    anchor: "center_screws",
+    custom_x_mm: -210,
+    custom_y_mm: 40,
+  };
 }
 
 export function createDefaultConfig(): JobConfig {
@@ -72,6 +94,7 @@ export function createDefaultConfig(): JobConfig {
       ],
     },
     panel: { rows: 1, cols: 1, gap_mm: 5.0 },
+    placement: defaultPlacement(),
     milling: {
       mode: "isolation",
       vbit_tip_mm: 0.1,
@@ -116,6 +139,9 @@ export function createDefaultConfig(): JobConfig {
       generate_staged_drills: true,
       generate_staged_milling: true,
       disabled_block_ids: [],
+      block_transforms: {},
+      block_order: [],
+      drill_edits: { deleted_indices: [], added_drills: [], diameter_overrides: {} },
     },
   };
 }
@@ -129,47 +155,52 @@ export function getBuiltInPresets(): MachineProfile[] {
   ];
 }
 
-function computePlan(boardW: number, boardH: number, cfg: JobConfig): CoordinatePlan {
-  const { stock_width_mm: sw, stock_height_mm: sh, screw_margin_mm: m, origin } = cfg.machine;
-  const { auto_center_between_screws: center, global_shift_x_mm: gx, global_shift_y_mm: gy } = cfg.offsets;
+function getStockRect(m: MachineProfile): [number, number, number, number] {
+  if (m.origin === "bottom_right") return [-m.stock_width_mm, 0, 0, m.stock_height_mm];
+  if (m.origin === "bottom_left") return [0, 0, m.stock_width_mm, m.stock_height_mm];
+  if (m.origin === "top_right") return [-m.stock_width_mm, -m.stock_height_mm, 0, 0];
+  return [0, -m.stock_height_mm, m.stock_width_mm, 0];
+}
 
-  let flipAxisX = -sw / 2;
-  let centerlineY = sh / 2;
-  let screwEast: [number, number] = [-m, centerlineY];
-  let screwWest: [number, number] = [-(sw - m), centerlineY];
-  let xMin = 0, xMax = 0, yMin = 0, yMax = 0;
+function computePlan(effW: number, effH: number, cfg: JobConfig): CoordinatePlan {
+  const m = cfg.machine;
+  const [sxMin, syMin, sxMax, syMax] = getStockRect(m);
+  const flipAxisX = (sxMin + sxMax) / 2;
+  const centerlineY = (syMin + syMax) / 2;
+  const screwEast: [number, number] = [sxMax - m.screw_margin_mm, centerlineY];
+  const screwWest: [number, number] = [sxMin + m.screw_margin_mm, centerlineY];
 
-  if (origin === "bottom_right") {
-    const sx = (center ? flipAxisX + boardW / 2 : 0) + gx;
-    const sy = (center ? centerlineY - boardH / 2 : 0) + gy;
-    xMin = -boardW + sx; xMax = sx;
-    yMin = sy; yMax = boardH + sy;
-  } else if (origin === "bottom_left") {
-    flipAxisX = sw / 2;
-    screwWest = [m, centerlineY];
-    screwEast = [sw - m, centerlineY];
-    const sx = (center ? flipAxisX - boardW / 2 : 0) + gx;
-    const sy = (center ? centerlineY - boardH / 2 : 0) + gy;
-    xMin = sx; xMax = boardW + sx;
-    yMin = sy; yMax = boardH + sy;
-  } else if (origin === "top_right") {
-    centerlineY = -sh / 2;
-    screwEast = [-m, centerlineY];
-    screwWest = [-(sw - m), centerlineY];
-    const sx = (center ? flipAxisX + boardW / 2 : 0) + gx;
-    const sy = (center ? centerlineY - boardH / 2 : -boardH) + gy;
-    xMin = -boardW + sx; xMax = sx;
-    yMin = sy; yMax = boardH + sy;
+  const pl = cfg.placement || defaultPlacement();
+  const anchor = !cfg.offsets.auto_center_between_screws && pl.anchor === "center_screws" ? "bottom_right" : pl.anchor;
+  const padMargin = 12.0;
+
+  let xMin: number;
+  let yMin: number;
+  if (anchor === "custom") {
+    xMin = pl.custom_x_mm;
+    yMin = pl.custom_y_mm;
+  } else if (anchor === "bottom_right") {
+    xMin = sxMax - effW - padMargin;
+    yMin = syMin + padMargin;
+  } else if (anchor === "bottom_left") {
+    xMin = sxMin + padMargin;
+    yMin = syMin + padMargin;
+  } else if (anchor === "top_right") {
+    xMin = sxMax - effW - padMargin;
+    yMin = syMax - effH - padMargin;
+  } else if (anchor === "top_left") {
+    xMin = sxMin + padMargin;
+    yMin = syMax - effH - padMargin;
   } else {
-    flipAxisX = sw / 2;
-    centerlineY = -sh / 2;
-    screwWest = [m, centerlineY];
-    screwEast = [sw - m, centerlineY];
-    const sx = (center ? flipAxisX - boardW / 2 : 0) + gx;
-    const sy = (center ? centerlineY - boardH / 2 : -boardH) + gy;
-    xMin = sx; xMax = boardW + sx;
-    yMin = sy; yMax = boardH + sy;
+    // center_screws
+    xMin = flipAxisX - effW / 2;
+    yMin = centerlineY - effH / 2;
   }
+
+  xMin += cfg.offsets.global_shift_x_mm;
+  yMin += cfg.offsets.global_shift_y_mm;
+  const xMax = xMin + effW;
+  const yMax = yMin + effH;
 
   const distRect = (px: number, py: number) => {
     const dx = Math.max(xMin - px, 0, px - xMax);
@@ -178,11 +209,11 @@ function computePlan(boardW: number, boardH: number, cfg: JobConfig): Coordinate
   };
 
   return {
-    origin,
-    stock_width_mm: sw,
-    stock_height_mm: sh,
-    board_width_mm: Number(boardW.toFixed(4)),
-    board_height_mm: Number(boardH.toFixed(4)),
+    origin: m.origin,
+    stock_width_mm: m.stock_width_mm,
+    stock_height_mm: m.stock_height_mm,
+    board_width_mm: Number(effW.toFixed(4)),
+    board_height_mm: Number(effH.toFixed(4)),
     flip_axis_x: Number(flipAxisX.toFixed(4)),
     centerline_y: Number(centerlineY.toFixed(4)),
     work_bbox: [Number(xMin.toFixed(4)), Number(yMin.toFixed(4)), Number(xMax.toFixed(4)), Number(yMax.toFixed(4))],
@@ -238,17 +269,6 @@ function makeRectPoly(cx: number, cy: number, w: number, h: number, angleDeg = 0
   return [r];
 }
 
-function makeOvalPoly(cx: number, cy: number, w: number, h: number, angleDeg = 0): Poly {
-  if (Math.abs(w - h) < 0.05) return makeCirclePoly(cx, cy, Math.max(w, h) / 2);
-  const major = Math.max(w, h);
-  const minor = Math.min(w, h);
-  const halfSpan = (major - minor) / 2;
-  const baseRad = ((angleDeg + (h > w ? 90 : 0)) * Math.PI) / 180;
-  const dx = Math.cos(baseRad) * halfSpan;
-  const dy = Math.sin(baseRad) * halfSpan;
-  return makeCapsulePoly(cx - dx, cy - dy, cx + dx, cy + dy, minor / 2, 7);
-}
-
 function makeCapsulePoly(x1: number, y1: number, x2: number, y2: number, r: number, capSegs = 6): Poly {
   const dx = x2 - x1, dy = y2 - y1;
   const len = Math.hypot(dx, dy);
@@ -265,6 +285,15 @@ function makeCapsulePoly(x1: number, y1: number, x2: number, y2: number, r: numb
   }
   ring.push(ring[0]);
   return [ring];
+}
+
+function makeOvalPoly(cx: number, cy: number, w: number, h: number, angleDeg = 0): Poly {
+  if (Math.abs(w - h) < 0.05) return makeCirclePoly(cx, cy, Math.max(w, h) / 2);
+  const major = Math.max(w, h), minor = Math.min(w, h);
+  const halfSpan = (major - minor) / 2;
+  const baseRad = ((angleDeg + (h > w ? 90 : 0)) * Math.PI) / 180;
+  const dx = Math.cos(baseRad) * halfSpan, dy = Math.sin(baseRad) * halfSpan;
+  return makeCapsulePoly(cx - dx, cy - dy, cx + dx, cy + dy, minor / 2, 7);
 }
 
 function safeCmt(text: string): string {
@@ -313,11 +342,64 @@ function optimizeTsp(blocks: PreviewBlock[]): PreviewBlock[] {
   return ordered.map((b, idx) => ({ ...b, id: idx, name: `Contour_${String(idx).padStart(3, "0")}` }));
 }
 
+function applyBlockEdits(blocks: PreviewBlock[], cfg: JobConfig): PreviewBlock[] {
+  const transforms = cfg.staging.block_transforms || {};
+  const disabled = new Set(cfg.staging.disabled_block_ids || []);
+  const customOrder = cfg.staging.block_order || [];
+
+  const transformed = blocks.map((b) => {
+    const tf: BlockTransform | undefined = transforms[b.id];
+    let pts = b.points;
+    let deleted = false;
+    let inverted = false;
+
+    if (tf) {
+      deleted = !!tf.deleted;
+      inverted = !!tf.inverted;
+      if (inverted) pts = [...pts].reverse();
+      if (Math.abs(tf.rotate_deg) > 1e-4 || Math.abs(tf.dx) > 1e-4 || Math.abs(tf.dy) > 1e-4) {
+        const cx = (b.bbox[0] + b.bbox[2]) / 2;
+        const cy = (b.bbox[1] + b.bbox[3]) / 2;
+        const rad = (tf.rotate_deg * Math.PI) / 180;
+        const cosA = Math.cos(rad), sinA = Math.sin(rad);
+        pts = pts.map(([px, py]) => {
+          const rx = px - cx, ry = py - cy;
+          return [
+            Number((cx + rx * cosA - ry * sinA + tf.dx).toFixed(4)),
+            Number((cy + rx * sinA + ry * cosA + tf.dy).toFixed(4)),
+          ] as [number, number];
+        });
+      }
+    }
+    const xs = pts.map((p) => p[0]);
+    const ys = pts.map((p) => p[1]);
+    return {
+      ...b,
+      enabled: !disabled.has(b.id) && !deleted,
+      deleted,
+      inverted,
+      points: pts,
+      bbox: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)] as [number, number, number, number],
+    };
+  });
+
+  if (customOrder.length > 0) {
+    const byId = new Map(transformed.map((b) => [b.id, b]));
+    const ordered: PreviewBlock[] = [];
+    for (const id of customOrder) {
+      const found = byId.get(id);
+      if (found) { ordered.push(found); byId.delete(id); }
+    }
+    for (const rest of byId.values()) ordered.push(rest);
+    return ordered;
+  }
+  return transformed;
+}
+
 function blocksToGcode(blocks: PreviewBlock[], cfg: JobConfig, zWork: number, title: string, desc: string): string {
   const body: string[] = [];
-  const disabled = new Set(cfg.staging.disabled_block_ids);
   for (const b of blocks) {
-    if (!b.enabled || disabled.has(b.id) || b.points.length < 2) continue;
+    if (!b.enabled || b.deleted || b.points.length < 2) continue;
     body.push(`(Block-name: ${b.name})`);
     const [x0, y0] = b.points[0];
     body.push(`G00 X${x0.toFixed(4)} Y${y0.toFixed(4)} ( rapid move to begin. )`);
@@ -332,18 +414,11 @@ function blocksToGcode(blocks: PreviewBlock[], cfg: JobConfig, zWork: number, ti
 }
 
 function generateScrewsGcode(plan: CoordinatePlan, m: MachineProfile, marginOverride?: number): string {
-  let east = plan.screw_east;
-  let west = plan.screw_west;
-  if (marginOverride !== undefined) {
-    const cy = plan.centerline_y;
-    if (plan.origin.endsWith("right")) {
-      east = [-marginOverride, cy];
-      west = [-(m.stock_width_mm - marginOverride), cy];
-    } else {
-      west = [marginOverride, cy];
-      east = [m.stock_width_mm - marginOverride, cy];
-    }
-  }
+  const [sxMin, , sxMax] = getStockRect(m);
+  const cy = plan.centerline_y;
+  const margin = marginOverride ?? m.screw_margin_mm;
+  const east: [number, number] = [sxMax - margin, cy];
+  const west: [number, number] = [sxMin + margin, cy];
   const body: string[] = [];
   for (const [pt, lbl] of [[east, "East Screw"], [west, "West Screw"]] as const) {
     body.push(`( ${lbl} at X=${pt[0].toFixed(4)} Y=${pt[1].toFixed(4)} )`);
@@ -370,21 +445,33 @@ function generateCutoutGcode(plan: CoordinatePlan, cfg: JobConfig): string {
   const { passes, final_z_mm: finalZ, tab_z_mm: tabZ, tab_width_mm: tabW, feed_xy_mm_min: fxy, feed_z_mm_min: fz } = cfg.cutout;
   const body: string[] = [];
 
+  const rotMod = (((cfg.placement?.rotation_deg ?? 0) % 180) + 180) % 180;
+  const isRotated90 = Math.abs(rotMod - 90) < 1;
+
   const hDivs: number[] = [];
-  if (cfg.panel.rows > 1) {
-    const sh = (plan.board_height_mm - cfg.panel.gap_mm * (cfg.panel.rows - 1)) / cfg.panel.rows;
-    for (let r = 1; r < cfg.panel.rows; r++) hDivs.push(yBottom + r * sh + (r - 0.5) * cfg.panel.gap_mm);
-  }
   const vDivs: number[] = [];
-  if (cfg.panel.cols > 1) {
-    const sw = (plan.board_width_mm - cfg.panel.gap_mm * (cfg.panel.cols - 1)) / cfg.panel.cols;
-    for (let c = 1; c < cfg.panel.cols; c++) vDivs.push(xLeft + c * sw + (c - 0.5) * cfg.panel.gap_mm);
+  if (!isRotated90 && rotMod < 1) {
+    if (cfg.panel.rows > 1) {
+      const sh = (plan.board_height_mm - cfg.panel.gap_mm * (cfg.panel.rows - 1)) / cfg.panel.rows;
+      for (let r = 1; r < cfg.panel.rows; r++) hDivs.push(yBottom + r * sh + (r - 0.5) * cfg.panel.gap_mm);
+    }
+    if (cfg.panel.cols > 1) {
+      const sw = (plan.board_width_mm - cfg.panel.gap_mm * (cfg.panel.cols - 1)) / cfg.panel.cols;
+      for (let c = 1; c < cfg.panel.cols; c++) vDivs.push(xLeft + c * sw + (c - 0.5) * cfg.panel.gap_mm);
+    }
+  } else if (isRotated90) {
+    if (cfg.panel.rows > 1) {
+      const sw = (plan.board_width_mm - cfg.panel.gap_mm * (cfg.panel.rows - 1)) / cfg.panel.rows;
+      for (let r = 1; r < cfg.panel.rows; r++) vDivs.push(xLeft + r * sw + (r - 0.5) * cfg.panel.gap_mm);
+    }
+    if (cfg.panel.cols > 1) {
+      const sh = (plan.board_height_mm - cfg.panel.gap_mm * (cfg.panel.cols - 1)) / cfg.panel.cols;
+      for (let c = 1; c < cfg.panel.cols; c++) hDivs.push(yBottom + c * sh + (c - 0.5) * cfg.panel.gap_mm);
+    }
   }
 
   const customByEdge: Record<string, number[]> = {};
-  for (const ct of cfg.cutout.custom_tabs) {
-    (customByEdge[ct.edge] ||= []).push(ct.position_mm);
-  }
+  for (const ct of cfg.cutout.custom_tabs) (customByEdge[ct.edge] ||= []).push(ct.position_mm);
   const bottomTabs = (customByEdge["bottom"]?.length ? customByEdge["bottom"] : [xMid]).map((x) => [x, yBottom] as [number, number]);
   const topTabs = (customByEdge["top"]?.length ? customByEdge["top"] : [xMid]).map((x) => [x, yTop] as [number, number]);
   const leftTabs = (customByEdge["left"]?.length ? customByEdge["left"] : [yMid]).map((y) => [xLeft, y] as [number, number]);
@@ -416,7 +503,6 @@ function generateCutoutGcode(plan: CoordinatePlan, cfg: JobConfig): string {
     body.push(`( === PASS ${p}/${passes} Z=${z.toFixed(4)}mm === )`);
     body.push(`G0 X${xRight.toFixed(4)} Y${yBottom.toFixed(4)}`);
     body.push(`G1 Z${z.toFixed(4)} F${fz.toFixed(1)}`);
-
     emitSeg(xRight, yBottom, xLeft, yBottom, z, bottomTabs, "Bottom");
     emitSeg(xLeft, yBottom, xLeft, yTop, z, leftTabs, "Left");
     emitSeg(xLeft, yTop, xRight, yTop, z, topTabs, "Top");
@@ -445,6 +531,36 @@ function generateCutoutGcode(plan: CoordinatePlan, cfg: JobConfig): string {
   );
 }
 
+/** PCB TraceMill-style Problem Finder: flags inter-net pad clearances narrower than V-bit effective cut width. */
+function detectClearanceProblems(pads: PadOverlay[], minClearanceMm: number, layer: string): ClearanceProblem[] {
+  const problems: ClearanceProblem[] = [];
+  const limit = 25;
+  for (let i = 0; i < pads.length && problems.length < limit; i++) {
+    const a = pads[i];
+    if (a.deleted) continue;
+    const ra = Math.min(a.w, a.h) / 2;
+    for (let j = i + 1; j < pads.length && problems.length < limit; j++) {
+      const b = pads[j];
+      if (b.deleted) continue;
+      if (a.net && b.net && a.net === b.net) continue;
+      const dist = Math.hypot(a.x - b.x, a.y - b.y);
+      const rb = Math.min(b.w, b.h) / 2;
+      const gap = dist - ra - rb;
+      if (gap < minClearanceMm) {
+        problems.push({
+          x: Number(((a.x + b.x) / 2).toFixed(3)),
+          y: Number(((a.y + b.y) / 2).toFixed(3)),
+          gap_mm: Number(gap.toFixed(3)),
+          net_a: a.net || `${a.ref}.${a.pad}`,
+          net_b: b.net || `${b.ref}.${b.pad}`,
+          layer,
+        });
+      }
+    }
+  }
+  return problems;
+}
+
 export function createBrowserProject(fileName: string, rawText: string): BrowserProject {
   const rawBoard = parseKicadPcbText(rawText, fileName);
   return {
@@ -463,12 +579,12 @@ export function createBrowserProject(fileName: string, rawText: string): Browser
 export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): GenerateResponse {
   proj.config = cfg;
   const src = proj.rawBoard;
+  const pl = cfg.placement || defaultPlacement();
 
-  // 1. Upgrade pads & tracks (non-destructive)
+  // 1. Upgrade pads & tracks
   let padsUpgraded = 0;
   let tracksUpgraded = 0;
   const compiledRules = cfg.upgrade.pad_rules.map((r) => ({ re: new RegExp(r.match_pattern, "i"), rule: r }));
-
   const basePads: RawPad[] = src.pads.map((p) => {
     if (!cfg.upgrade.enabled || p.padType !== "thru_hole") return { ...p };
     const matched = compiledRules.find((cr) => cr.re.test(p.footprintLibId) || cr.re.test(p.footprintRef));
@@ -476,7 +592,6 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
     padsUpgraded++;
     return { ...p, sizeX: matched.rule.pad_w_mm, sizeY: matched.rule.pad_h_mm, drill: matched.rule.drill_mm };
   });
-
   const baseTracks: RawTrack[] = src.tracks.map((t) => {
     if (cfg.upgrade.enabled && cfg.upgrade.min_track_width_mm && t.width < cfg.upgrade.min_track_width_mm) {
       tracksUpgraded++;
@@ -486,8 +601,8 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
   });
 
   // 2. Panelize (rows x cols)
-  const panelW = src.width * cfg.panel.cols + cfg.panel.gap_mm * (cfg.panel.cols - 1);
-  const panelH = src.height * cfg.panel.rows + cfg.panel.gap_mm * (cfg.panel.rows - 1);
+  const rawPanelW = src.width * cfg.panel.cols + cfg.panel.gap_mm * (cfg.panel.cols - 1);
+  const rawPanelH = src.height * cfg.panel.rows + cfg.panel.gap_mm * (cfg.panel.rows - 1);
   const stepX = src.width + cfg.panel.gap_mm;
   const stepY = src.height + cfg.panel.gap_mm;
 
@@ -496,32 +611,40 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
   const panelVias: Array<{ x: number; y: number; size: number; drill: number; netName: string }> = [];
   for (let r = 0; r < cfg.panel.rows; r++) {
     for (let c = 0; c < cfg.panel.cols; c++) {
-      const dx = c * stepX;
-      const dy = r * stepY;
+      const dx = c * stepX, dy = r * stepY;
       const suffix = r === 0 && c === 0 ? "" : `_${r + 1}_${c + 1}`;
-      for (const p of basePads) {
-        panelPads.push({ ...p, footprintRef: p.footprintRef + suffix, absX: p.absX + dx, absY: p.absY + dy });
-      }
-      for (const t of baseTracks) {
-        panelTracks.push({ ...t, x1: t.x1 + dx, y1: t.y1 + dy, x2: t.x2 + dx, y2: t.y2 + dy });
-      }
-      for (const v of src.vias) {
-        panelVias.push({ ...v, x: v.x + dx, y: v.y + dy });
-      }
+      for (const p of basePads) panelPads.push({ ...p, footprintRef: p.footprintRef + suffix, absX: p.absX + dx, absY: p.absY + dy });
+      for (const t of baseTracks) panelTracks.push({ ...t, x1: t.x1 + dx, y1: t.y1 + dy, x2: t.x2 + dx, y2: t.y2 + dy });
+      for (const v of src.vias) panelVias.push({ ...v, x: v.x + dx, y: v.y + dy });
     }
   }
 
-  // 3. Coordinate plan
-  const plan = computePlan(panelW, panelH, cfg);
-  const [wx0, wy0, wx1] = plan.work_bbox;
-  const negX = plan.origin === "bottom_right" || plan.origin === "top_right";
+  // 3. Board Rotation (0..360°) & Effective Rotated Bounding Box
+  const rotDeg = pl.rotation_deg || 0;
+  const rotRad = (rotDeg * Math.PI) / 180;
+  const cosR = Math.cos(rotRad), sinR = Math.sin(rotRad);
+  const effW = Math.abs(rawPanelW * cosR) + Math.abs(rawPanelH * sinR);
+  const effH = Math.abs(rawPanelW * sinR) + Math.abs(rawPanelH * cosR);
+
+  const plan = computePlan(effW, effH, cfg);
+  const [wx0, wy0, wx1, wy1] = plan.work_bbox;
+  const boardCenterX = (wx0 + wx1) / 2;
+  const boardCenterY = (wy0 + wy1) / 2;
 
   const mapPoint = (kicadX: number, kicadY: number, face: "face1" | "face2"): [number, number] => {
-    const relX = kicadX - src.minX;
-    const relY = src.minY + panelH - kicadY; // KiCad +Y down -> CNC +Y up
-    const xPos = face === "face1" ? panelW - relX : relX; // Face 1 (Bottom) mirrored in X
-    let cx = negX ? wx1 - xPos : wx0 + xPos;
-    let cy = wy0 + relY;
+    // Centered local coordinates in mm (+Y up)
+    let lx = kicadX - src.minX - rawPanelW / 2;
+    let ly = rawPanelH / 2 - (kicadY - src.minY);
+    // Apply board rotation
+    let rx = lx * cosR - ly * sinR;
+    let ry = lx * sinR + ly * cosR;
+    // Mirror X for Face 1 (Bottom Copper) + user Mirror X/Y
+    const mirrorX = (face === "face1") !== !!pl.mirror_x;
+    if (mirrorX) rx = -rx;
+    if (pl.mirror_y) ry = -ry;
+
+    let cx = boardCenterX + rx;
+    let cy = boardCenterY + ry;
     if (face === "face2") {
       cx += cfg.offsets.face2_shift_x_mm;
       cy += cfg.offsets.face2_shift_y_mm;
@@ -535,16 +658,53 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
     return [Number(cx.toFixed(4)), Number(cy.toFixed(4))];
   };
 
-  // 4. Boolean Union Multi-Pass Isolation Routing per copper layer (Face 1 = B.Cu, Face 2 = F.Cu)
-  const buildLayerBlocks = (layerName: "B.Cu" | "F.Cu", face: "face1" | "face2"): PreviewBlock[] => {
-    const effDia = Math.max(
-      cfg.milling.mill_diameter_mm,
-      calcVbitEffectiveWidth(cfg.milling.vbit_tip_mm ?? 0.1, cfg.milling.vbit_angle_deg ?? 30, cfg.milling.z_work_mm)
-    );
+  // 4. Boolean Union Multi-Pass Isolation + Realistic Copper Overlays
+  const effDia = Math.max(
+    cfg.milling.mill_diameter_mm,
+    calcVbitEffectiveWidth(cfg.milling.vbit_tip_mm ?? 0.1, cfg.milling.vbit_angle_deg ?? 30, cfg.milling.z_work_mm)
+  );
+  const drillEdits = cfg.staging.drill_edits || { deleted_indices: [], added_drills: [], diameter_overrides: {} };
+  const deletedDrillSet = new Set(drillEdits.deleted_indices);
+
+  const buildLayer = (layerName: "B.Cu" | "F.Cu", face: "face1" | "face2") => {
     const passes = Math.max(1, Math.min(5, Math.round(cfg.milling.passes ?? 1)));
     const overlapFrac = Math.min(0.8, Math.max(0, (cfg.milling.overlap_pct ?? 20) / 100));
     const stepover = effDia * (1 - overlapFrac);
     const blocks: PreviewBlock[] = [];
+    const padOverlays: PadOverlay[] = [];
+    const trackOverlays: CopperTrackOverlay[] = [];
+
+    let pthCounter = 0;
+    for (const p of panelPads) {
+      const isPth = p.drill > 0;
+      const pIdx = isPth ? pthCounter++ : -1;
+      const onLayer = p.padType === "thru_hole" || p.layers.some((l) => l === layerName || l === "*.Cu");
+      if (!onLayer) continue;
+      const [cx, cy] = mapPoint(p.absX, p.absY, face);
+      const effAngle = ((face === "face1") !== !!pl.mirror_x ? -1 : 1) * (p.angleDeg + rotDeg);
+      const drillVal = pIdx >= 0 && drillEdits.diameter_overrides[pIdx] ? drillEdits.diameter_overrides[pIdx] : p.drill;
+      padOverlays.push({
+        index: pIdx,
+        ref: p.footprintRef,
+        pad: p.padNumber,
+        net: p.netName,
+        x: cx,
+        y: cy,
+        w: p.sizeX,
+        h: p.sizeY,
+        drill: drillVal,
+        shape: p.shape,
+        angle: effAngle,
+        deleted: pIdx >= 0 && deletedDrillSet.has(pIdx),
+      });
+    }
+
+    for (const t of panelTracks) {
+      if (t.layer !== layerName) continue;
+      const [x1, y1] = mapPoint(t.x1, t.y1, face);
+      const [x2, y2] = mapPoint(t.x2, t.y2, face);
+      trackOverlays.push({ x1, y1, x2, y2, width: t.width, net: t.netName });
+    }
 
     for (let passIdx = 0; passIdx < passes; passIdx++) {
       const toolR = effDia / 2 + passIdx * stepover;
@@ -556,17 +716,13 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
         netPolys.set(key, list);
       };
 
-      for (const p of panelPads) {
-        const onLayer = p.padType === "thru_hole" || p.layers.some((l) => l === layerName || l === "*.Cu");
-        if (!onLayer) continue;
-        const [cx, cy] = mapPoint(p.absX, p.absY, face);
-        const effAngle = face === "face1" ? -p.angleDeg : p.angleDeg;
-        if (p.shape === "rect" || p.shape === "roundrect") {
-          addPoly(p.netName, makeRectPoly(cx, cy, p.sizeX + toolR * 2, p.sizeY + toolR * 2, effAngle));
-        } else if (p.shape === "oval") {
-          addPoly(p.netName, makeOvalPoly(cx, cy, p.sizeX + toolR * 2, p.sizeY + toolR * 2, effAngle));
+      for (const po of padOverlays) {
+        if (po.shape === "rect" || po.shape === "roundrect") {
+          addPoly(po.net, makeRectPoly(po.x, po.y, po.w + toolR * 2, po.h + toolR * 2, po.angle));
+        } else if (po.shape === "oval") {
+          addPoly(po.net, makeOvalPoly(po.x, po.y, po.w + toolR * 2, po.h + toolR * 2, po.angle));
         } else {
-          addPoly(p.netName, makeCirclePoly(cx, cy, Math.max(p.sizeX, p.sizeY) / 2 + toolR));
+          addPoly(po.net, makeCirclePoly(po.x, po.y, Math.max(po.w, po.h) / 2 + toolR));
         }
       }
 
@@ -575,11 +731,8 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
         addPoly(v.netName, makeCirclePoly(cx, cy, v.size / 2 + toolR));
       }
 
-      for (const t of panelTracks) {
-        if (t.layer !== layerName) continue;
-        const [x1, y1] = mapPoint(t.x1, t.y1, face);
-        const [x2, y2] = mapPoint(t.x2, t.y2, face);
-        addPoly(t.netName, makeCapsulePoly(x1, y1, x2, y2, t.width / 2 + toolR));
+      for (const tr of trackOverlays) {
+        addPoly(tr.net, makeCapsulePoly(tr.x1, tr.y1, tr.x2, tr.y2, tr.width / 2 + toolR));
       }
 
       for (const [, polys] of netPolys.entries()) {
@@ -607,13 +760,16 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
         }
       }
     }
-    return cfg.milling.optimize_tsp && blocks.length > 1 ? optimizeTsp(blocks) : blocks;
+
+    const ordered = cfg.milling.optimize_tsp && blocks.length > 1 ? optimizeTsp(blocks) : blocks;
+    const edited = face === "face1" ? applyBlockEdits(ordered, cfg) : ordered;
+    return { blocks: edited, padOverlays, trackOverlays };
   };
 
-  const face1Blocks = buildLayerBlocks("B.Cu", "face1");
-  const face2Blocks = buildLayerBlocks("F.Cu", "face2");
-  proj.face1Blocks = face1Blocks;
-  proj.face2Blocks = face2Blocks;
+  const layer1 = buildLayer("B.Cu", "face1");
+  const layer2 = buildLayer("F.Cu", "face2");
+  proj.face1Blocks = layer1.blocks;
+  proj.face2Blocks = layer2.blocks;
 
   // 5. Build all G-code files
   const files: Record<string, string> = {};
@@ -624,39 +780,38 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
     cfg.autolevel.enabled && proj.heightmap ? applyBilinearAutolevel(gcode, proj.heightmap, cfg.autolevel.max_segment_mm) : gcode;
 
   files["01_Face1_Bottom_Copper_Isolation.nc"] = maybeWarp(
-    blocksToGcode(face1Blocks, cfg, cfg.milling.z_work_mm, "01_Face1_Bottom_Copper_Isolation.nc", `Bottom Copper Isolation [${cfg.milling.passes ?? 1} pass]`)
+    blocksToGcode(layer1.blocks, cfg, cfg.milling.z_work_mm, "01_Face1_Bottom_Copper_Isolation.nc", `Bottom Copper Isolation [${cfg.milling.passes ?? 1} pass | Rot ${rotDeg}deg]`)
   );
   if (cfg.milling.generate_deepcut) {
     files[`01_Face1_Bottom_Copper_DeepCut_${cfg.milling.deepcut_z_mm.toFixed(2)}mm.nc`] = maybeWarp(
-      blocksToGcode(face1Blocks, cfg, cfg.milling.deepcut_z_mm, "01_Face1_DeepCut.nc", `Bottom Copper DeepCut Z=${cfg.milling.deepcut_z_mm}mm`)
+      blocksToGcode(layer1.blocks, cfg, cfg.milling.deepcut_z_mm, "01_Face1_DeepCut.nc", `Bottom Copper DeepCut Z=${cfg.milling.deepcut_z_mm}mm`)
     );
   }
-
   files["02_Face2_Top_Copper_Isolation.nc"] = maybeWarp(
-    blocksToGcode(face2Blocks, cfg, cfg.milling.z_work_mm, "02_Face2_Top_Copper_Isolation.nc", "Top Copper Isolation")
+    blocksToGcode(layer2.blocks, cfg, cfg.milling.z_work_mm, "02_Face2_Top_Copper_Isolation.nc", `Top Copper Isolation [Rot ${rotDeg}deg]`)
   );
   if (cfg.milling.generate_deepcut) {
     files[`02_Face2_Top_Copper_DeepCut_${cfg.milling.deepcut_z_mm.toFixed(2)}mm.nc`] = maybeWarp(
-      blocksToGcode(face2Blocks, cfg, cfg.milling.deepcut_z_mm, "02_Face2_DeepCut.nc", `Top Copper DeepCut Z=${cfg.milling.deepcut_z_mm}mm`)
+      blocksToGcode(layer2.blocks, cfg, cfg.milling.deepcut_z_mm, "02_Face2_DeepCut.nc", `Top Copper DeepCut Z=${cfg.milling.deepcut_z_mm}mm`)
     );
   }
 
-  // Drills
+  // Drills (with interactive delete / override / add!)
   const pthPads = panelPads.filter((p) => p.drill > 0);
   const drillGroups = new Map<string, [number, number][]>();
   const drillPtsF1: [number, number][] = [];
   const drillPtsF2: [number, number][] = [];
 
-  for (const p of pthPads) {
+  pthPads.forEach((p, idx) => {
+    if (deletedDrillSet.has(idx)) return;
     const pt1 = mapPoint(p.absX, p.absY, "face1");
     const pt2 = mapPoint(p.absX, p.absY, "face2");
     drillPtsF1.push(pt1);
     drillPtsF2.push(pt2);
-    const dk = `${p.drill.toFixed(2)}mm`;
-    const list = drillGroups.get(dk) || [];
-    list.push(pt1);
-    drillGroups.set(dk, list);
-  }
+    const effDrill = drillEdits.diameter_overrides[idx] ?? p.drill;
+    const dk = `${effDrill.toFixed(2)}mm`;
+    (drillGroups.get(dk) || (drillGroups.set(dk, []), drillGroups.get(dk)!)).push(pt1);
+  });
 
   for (const v of panelVias) {
     if (v.drill <= 0) continue;
@@ -665,9 +820,16 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
     drillPtsF1.push(pt1);
     drillPtsF2.push(pt2);
     const dk = `${v.drill.toFixed(2)}mm`;
-    const list = drillGroups.get(dk) || [];
-    list.push(pt1);
-    drillGroups.set(dk, list);
+    (drillGroups.get(dk) || (drillGroups.set(dk, []), drillGroups.get(dk)!)).push(pt1);
+  }
+
+  for (const customD of drillEdits.added_drills) {
+    const pt1: [number, number] = [customD.x, customD.y];
+    const pt2: [number, number] = [2 * plan.flip_axis_x - customD.x, customD.y];
+    drillPtsF1.push(pt1);
+    drillPtsF2.push(pt2);
+    const dk = `${customD.drill_mm.toFixed(2)}mm`;
+    (drillGroups.get(dk) || (drillGroups.set(dk, []), drillGroups.get(dk)!)).push(pt1);
   }
 
   const emitDrills = (pts: [number, number][], title: string, desc: string) => {
@@ -686,10 +848,10 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
   let toolIdx = 1;
   for (const [dia, pts] of Array.from(drillGroups.entries()).sort()) {
     if (cfg.staging.generate_drills_by_size) {
-      files[`Drills_By_Size/Drill_Tool_${String(toolIdx).padStart(2, "0")}_${dia}_${pts.length}Holes.nc`] = emitDrills(pts, `Drill_${dia}`, `Tool ${toolIdx} (${dia})`);
+      files[`Drills_By_Size/Drill_Tool_${String(toolIdx).padStart(2, "0")}_${dia}_${pts.length}Holes.nc`] = emitDrills(pts, `Drill_${dia}`, `Tool ${toolIdx} [${dia}]`);
     }
     if (cfg.staging.generate_staged_drills) {
-      files[`Drills_Staged_Phases/Stage_${String(toolIdx).padStart(2, "0")}_Drills_${dia}_${pts.length}Holes.nc`] = emitDrills(pts, `Stage_${toolIdx}_${dia}`, `Stage ${toolIdx} (${dia})`);
+      files[`Drills_Staged_Phases/Stage_${String(toolIdx).padStart(2, "0")}_Drills_${dia}_${pts.length}Holes.nc`] = emitDrills(pts, `Stage_${toolIdx}_${dia}`, `Stage ${toolIdx} [${dia}]`);
     }
     toolIdx++;
   }
@@ -700,43 +862,38 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
       const [tx, ty] = cfg.staging.test_hole_xy;
       best = drillPtsF1.reduce((a, b) => (Math.hypot(b[0] - tx, b[1] - ty) < Math.hypot(a[0] - tx, a[1] - ty) ? b : a), best);
     }
-    files["Drills_Staged_Phases/Stage_00_SINGLE_TEST_HOLE_Verify_Alignment.nc"] = emitDrills([best], "Stage_00_SINGLE_TEST_HOLE.nc", `Visual alignment check at (${best[0]}, ${best[1]})`);
+    files["Drills_Staged_Phases/Stage_00_SINGLE_TEST_HOLE_Verify_Alignment.nc"] = emitDrills([best], "Stage_00_SINGLE_TEST_HOLE.nc", `Visual alignment check at [${best[0]}, ${best[1]}]`);
   }
 
-  if (cfg.staging.generate_staged_milling && face1Blocks.length > 0) {
-    const [bx0, by0, bx1, by1] = plan.work_bbox;
-    const bSpan = Math.max(bx1 - bx0, by1 - by0, 1);
-    const bxMid = (bx0 + bx1) / 2;
-    const byMid = (by0 + by1) / 2;
+  if (cfg.staging.generate_staged_milling && layer1.blocks.length > 0) {
+    const bSpan = Math.max(wx1 - wx0, wy1 - wy0, 1);
     const phaseMap: Record<string, PreviewBlock[]> = {
       "Face1_Milling_Staged_Phases/Phase_01_Center_ICs_And_Fine_Pads.nc": [],
       "Face1_Milling_Staged_Phases/Phase_02_Right_Side_And_Terminals.nc": [],
       "Face1_Milling_Staged_Phases/Phase_03_Left_Side_And_Peripherals.nc": [],
       "Face1_Milling_Staged_Phases/Phase_04_Main_Perimeter_And_Power_Buses.nc": [],
     };
-    for (const b of face1Blocks) {
+    for (const b of layer1.blocks) {
+      if (!b.enabled || b.deleted) continue;
       const span = Math.max(b.bbox[2] - b.bbox[0], b.bbox[3] - b.bbox[1]);
       const cx = (b.bbox[0] + b.bbox[2]) / 2;
       const cy = (b.bbox[1] + b.bbox[3]) / 2;
       if (span > bSpan * 0.42) phaseMap["Face1_Milling_Staged_Phases/Phase_04_Main_Perimeter_And_Power_Buses.nc"].push(b);
-      else if (Math.abs(cx - bxMid) < (bx1 - bx0) * 0.28 && Math.abs(cy - byMid) < (by1 - by0) * 0.3) phaseMap["Face1_Milling_Staged_Phases/Phase_01_Center_ICs_And_Fine_Pads.nc"].push(b);
-      else if (cx >= bxMid) phaseMap["Face1_Milling_Staged_Phases/Phase_02_Right_Side_And_Terminals.nc"].push(b);
+      else if (Math.abs(cx - boardCenterX) < (wx1 - wx0) * 0.28 && Math.abs(cy - boardCenterY) < (wy1 - wy0) * 0.3) phaseMap["Face1_Milling_Staged_Phases/Phase_01_Center_ICs_And_Fine_Pads.nc"].push(b);
+      else if (cx >= boardCenterX) phaseMap["Face1_Milling_Staged_Phases/Phase_02_Right_Side_And_Terminals.nc"].push(b);
       else phaseMap["Face1_Milling_Staged_Phases/Phase_03_Left_Side_And_Peripherals.nc"].push(b);
     }
     for (const [pname, pblocks] of Object.entries(phaseMap)) {
-      if (pblocks.length > 0) {
-        files[pname] = blocksToGcode(pblocks, cfg, cfg.milling.z_work_mm, pname, `Staged Milling Phase [${pblocks.length} contours]`);
-      }
+      if (pblocks.length > 0) files[pname] = blocksToGcode(pblocks, cfg, cfg.milling.z_work_mm, pname, `Staged Milling Phase [${pblocks.length} contours]`);
     }
   }
 
-  if (cfg.cutout.enabled) {
-    files[`04_Board_Cutout_${cfg.cutout.tool_diameter_mm}mm_EndMill.nc`] = generateCutoutGcode(plan, cfg);
-  }
+  if (cfg.cutout.enabled) files[`04_Board_Cutout_${cfg.cutout.tool_diameter_mm}mm_EndMill.nc`] = generateCutoutGcode(plan, cfg);
   files["project.k2g.json"] = JSON.stringify(cfg, null, 2);
   proj.files = files;
 
-  // 6. Preflight safety check
+  // 6. Preflight safety check + Problem Finder
+  const [sxMin, syMin, sxMax, syMax] = getStockRect(cfg.machine);
   const issues: PreflightIssue[] = [];
   if (plan.min_screw_clearance_mm < cfg.machine.screw_safe_clearance_mm) {
     issues.push({
@@ -745,13 +902,17 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
       message: `Work envelope is within ${plan.min_screw_clearance_mm.toFixed(1)}mm of a fixing screw (min safe: ${cfg.machine.screw_safe_clearance_mm}mm).`,
     });
   }
-  const [bx0, by0, bx1, by1] = plan.work_bbox;
-  const xOut = negX ? bx0 < -cfg.machine.stock_width_mm - 0.5 || bx1 > 0.5 : bx0 < -0.5 || bx1 > cfg.machine.stock_width_mm + 0.5;
-  const yOut = cfg.machine.origin.startsWith("bottom")
-    ? by0 < -0.5 || by1 > cfg.machine.stock_height_mm + 0.5
-    : by0 < -cfg.machine.stock_height_mm - 0.5 || by1 > 0.5;
-  if (xOut || yOut) {
+  if (wx0 < sxMin - 0.5 || wx1 > sxMax + 0.5 || wy0 < syMin - 0.5 || wy1 > syMax + 0.5) {
     issues.push({ severity: "error", code: "OUT_OF_BOUNDS", message: "Board/Panel exceeds stock dimensions!" });
+  }
+
+  const clearanceProblems = detectClearanceProblems(layer1.padOverlays, effDia, "B.Cu");
+  if (clearanceProblems.length > 0) {
+    issues.push({
+      severity: "warning",
+      code: "TIGHT_CLEARANCE",
+      message: `${clearanceProblems.length} tight pad gap(s) narrower than V-bit width (${effDia.toFixed(2)}mm) — inspect red rings on canvas.`,
+    });
   }
 
   const preflight: PreflightReport = {
@@ -765,8 +926,8 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
 
   const boardOut: ParsedBoard = {
     file_name: src.fileName,
-    width_mm: Number(panelW.toFixed(3)),
-    height_mm: Number(panelH.toFixed(3)),
+    width_mm: Number(effW.toFixed(3)),
+    height_mm: Number(effH.toFixed(3)),
     footprint_count: src.footprintCount * cfg.panel.rows * cfg.panel.cols,
     perimeter_nets: src.perimeterNets,
     drill_histogram: src.drillHistogram,
@@ -787,7 +948,16 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
     preflight,
     upgrade_stats: { pads_upgraded: padsUpgraded, tracks_upgraded: tracksUpgraded, zones_upgraded: 0 },
     generated_files: Object.keys(files).sort(),
-    preview: { face1_blocks: face1Blocks, face2_blocks: face2Blocks, drill_points_face1: drillPtsF1 },
+    preview: {
+      face1_blocks: layer1.blocks,
+      face2_blocks: layer2.blocks,
+      drill_points_face1: drillPtsF1,
+      pad_overlays_face1: layer1.padOverlays,
+      pad_overlays_face2: layer2.padOverlays,
+      copper_tracks_face1: layer1.trackOverlays,
+      copper_tracks_face2: layer2.trackOverlays,
+      clearance_problems: clearanceProblems,
+    },
   };
   proj.lastResponse = response;
   return response;
@@ -806,7 +976,7 @@ export function exportBrowserSubset(
   const fileName = payload.title || (payload.mode === "resume" ? `RESUME_${payload.face}.nc` : `Repair_${payload.face}.nc`);
   return {
     file_name: fileName.endsWith(".nc") ? fileName : `${fileName}.nc`,
-    gcode: blocksToGcode(subset, proj.config, z, fileName, `bCNC ${payload.mode} export (${subset.length} blocks)`),
+    gcode: blocksToGcode(subset, proj.config, z, fileName, `bCNC ${payload.mode} export [${subset.length} blocks]`),
   };
 }
 
@@ -834,9 +1004,7 @@ export function generateBrowserProbeGrid(proj: BrowserProject): string {
 
 export async function downloadBrowserZip(proj: BrowserProject): Promise<void> {
   const zip = new JSZip();
-  for (const [name, content] of Object.entries(proj.files)) {
-    zip.file(name, content);
-  }
+  for (const [name, content] of Object.entries(proj.files)) zip.file(name, content);
   const blob = await zip.generateAsync({ type: "blob" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");

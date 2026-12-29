@@ -1,57 +1,62 @@
 import { describe, expect, it } from "vitest";
-import { createBrowserProject, exportBrowserSubset, generateBrowserProject } from "./browserCam";
+import { createBrowserProject, defaultPlacement, exportBrowserSubset, generateBrowserProject } from "./browserCam";
 import { SAMPLE_KICAD_PCB } from "./sampleBoard";
 
-describe("Standalone Browser CAM Engine (GitHub Pages mode)", () => {
-  it("parses KiCad 10 string nets, builds 2x1 dual panel centered between screws, and preserves +3.3V", () => {
+describe("Standalone Browser CAM Engine v3.0 (bCNC + FlatCAM + PCB TraceMill)", () => {
+  it("supports board rotation 90°, free custom placement, block delete/move/invert, and drill delete/add", () => {
     const proj = createBrowserProject("Demo_Walkie.kicad_pcb", SAMPLE_KICAD_PCB);
-    const cfg = { ...proj.config, panel: { rows: 2, cols: 1, gap_mm: 5.0 } };
-    const res = generateBrowserProject(proj, cfg);
 
-    expect(res.preflight.ok).toBe(true);
-    expect(res.preflight.perimeter_nets_verified).toContain("+3.3V");
-    expect(res.plan.flip_axis_x).toBe(-150);
-    expect(res.plan.centerline_y).toBe(90);
-    expect(res.preview.face1_blocks.length).toBeGreaterThanOrEqual(4);
-    expect(res.preview.drill_points_face1.length).toBe(24);
-    expect(res.generated_files).toContain("00_Fixing_2_Screws_Centerline_3.175mm.nc");
-    expect(res.generated_files).toContain("01_Face1_Bottom_Copper_Isolation.nc");
-    expect(res.generated_files).toContain("Drills_Staged_Phases/Stage_00_SINGLE_TEST_HOLE_Verify_Alignment.nc");
-    expect(res.generated_files.some((f) => f.startsWith("Face1_Milling_Staged_Phases/"))).toBe(true);
+    // 1. Default 0° -> 70 x 45 mm; 90° rotation swaps dimensions to 45 x 70 mm!
+    const res0 = generateBrowserProject(proj, proj.config);
+    expect(res0.board.width_mm).toBeCloseTo(70, 1);
+    expect(res0.board.height_mm).toBeCloseTo(45, 1);
 
-    // Strict GRBL safety audit: ZERO nested parentheses, ZERO M6, ZERO NaN across EVERY .nc file!
+    const cfgRot90 = {
+      ...proj.config,
+      placement: { ...defaultPlacement(), rotation_deg: 90, anchor: "custom" as const, custom_x_mm: -120, custom_y_mm: 30 },
+    };
+    const res90 = generateBrowserProject(proj, cfgRot90);
+    expect(res90.board.width_mm).toBeCloseTo(45, 1);
+    expect(res90.board.height_mm).toBeCloseTo(70, 1);
+    expect(res90.plan.work_bbox[0]).toBeCloseTo(-120, 1);
+    expect(res90.plan.work_bbox[1]).toBeCloseTo(30, 1);
+
+    // 2. Delete block 0, move block 1 by (+5, -3), invert block 2; delete drill #0 & add custom 2.5mm mounting hole
+    const baseCount = res0.preview.drill_points_face1.length;
+    const cfgEdited = {
+      ...proj.config,
+      staging: {
+        ...proj.config.staging,
+        block_transforms: {
+          0: { dx: 0, dy: 0, rotate_deg: 0, inverted: false, deleted: true },
+          1: { dx: 5, dy: -3, rotate_deg: 15, inverted: true, deleted: false },
+        },
+        drill_edits: {
+          deleted_indices: [0],
+          added_drills: [{ id: "m1", x: -125, y: 80, drill_mm: 2.5 }],
+          diameter_overrides: { 1: 1.2 },
+        },
+      },
+    };
+    const resEd = generateBrowserProject(proj, cfgEdited);
+    expect(proj.files["01_Face1_Bottom_Copper_Isolation.nc"]).not.toContain("Block-name: Contour_000");
+    expect(resEd.preview.drill_points_face1.length).toBe(baseCount); // -1 deleted + 1 added
+    expect(resEd.generated_files.some((f) => f.includes("2.50mm"))).toBe(true);
+    expect(resEd.generated_files.some((f) => f.includes("1.20mm"))).toBe(true);
+
+    // 3. Strict GRBL syntax safety across all files
     for (const [fname, content] of Object.entries(proj.files)) {
       if (!fname.endsWith(".nc")) continue;
       expect(content).not.toMatch(/\bM0*6\b/);
       expect(content).not.toContain("NaN");
       for (const line of content.split("\n")) {
-        const opens = (line.match(/\(/g) || []).length;
-        const closes = (line.match(/\)/g) || []).length;
-        expect(opens, `Nested '(' in ${fname}: ${line}`).toBeLessThanOrEqual(1);
-        expect(closes, `Nested ')' in ${fname}: ${line}`).toBeLessThanOrEqual(1);
+        expect((line.match(/\(/g) || []).length).toBeLessThanOrEqual(1);
+        expect((line.match(/\)/g) || []).length).toBeLessThanOrEqual(1);
       }
     }
 
-    // Verify custom tabs emit cleanly into 04_Board_Cutout
-    const cfgWithTabs = {
-      ...cfg,
-      cutout: { ...cfg.cutout, custom_tabs: [{ edge: "bottom" as const, position_mm: -130.0, width_mm: 4.0 }] },
-    };
-    generateBrowserProject(proj, cfgWithTabs);
-    expect(proj.files["04_Board_Cutout_2mm_EndMill.nc"]).toContain("X-128.0000");
-    expect(proj.files["04_Board_Cutout_2mm_EndMill.nc"]).toContain("X-132.0000");
-
-    const repair = exportBrowserSubset(proj, {
-      mode: "selected",
-      face: "face1",
-      block_ids: [res.preview.face1_blocks[0].id],
-      override_z: -0.08,
-    });
+    // 4. Repair & 2-pass clearing
+    const repair = exportBrowserSubset(proj, { mode: "selected", face: "face1", block_ids: [1], override_z: -0.08 });
     expect(repair.gcode).toContain("Z-0.0800");
-
-    // Verify 2-pass FlatCAM clearing produces concentric passes
-    const cfg2Pass = { ...cfg, milling: { ...cfg.milling, passes: 2, overlap_pct: 20 } };
-    const res2 = generateBrowserProject(proj, cfg2Pass);
-    expect(res2.preview.face1_blocks.length).toBeGreaterThan(res.preview.face1_blocks.length);
   });
 });

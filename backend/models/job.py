@@ -102,6 +102,36 @@ class AutolevelConfig(BaseModel):
     max_segment_mm: float = 2.0
 
 
+class PlacementConfig(BaseModel):
+    rotation_deg: float = 0.0
+    mirror_x: bool = False
+    mirror_y: bool = False
+    anchor: Literal["center_screws", "bottom_right", "bottom_left", "top_left", "top_right", "center_origin", "custom"] = "center_screws"
+    custom_x_mm: float = 0.0
+    custom_y_mm: float = 0.0
+
+
+class BlockTransform(BaseModel):
+    dx: float = 0.0
+    dy: float = 0.0
+    rot_deg: float = 0.0
+    inverted: bool = False
+
+
+class CustomDrill(BaseModel):
+    id: str
+    x_mm: float
+    y_mm: float
+    diameter_mm: float = 1.0
+    ref: str = "CUSTOM"
+
+
+class DrillEdits(BaseModel):
+    deleted_keys: list[str] = Field(default_factory=list)
+    override_diameters: dict[str, float] = Field(default_factory=dict)
+    custom_drills: list[CustomDrill] = Field(default_factory=list)
+
+
 class StageConfig(BaseModel):
     generate_stage0_test_hole: bool = True
     test_hole_xy: tuple[float, float] | None = None  # User-selected pad in CNC coords
@@ -109,12 +139,16 @@ class StageConfig(BaseModel):
     generate_staged_drills: bool = True
     generate_staged_milling: bool = True
     disabled_block_ids: list[int] = Field(default_factory=list)
+    block_transforms: dict[int, BlockTransform] = Field(default_factory=dict)
+    block_order: list[int] = Field(default_factory=list)
+    drill_edits: DrillEdits = Field(default_factory=DrillEdits)
 
 
 class JobConfig(BaseModel):
     machine: MachineProfile = Field(default_factory=MachineProfile.preset_cnc3018_default)
     upgrade: UpgradeRules = Field(default_factory=UpgradeRules)
     panel: PanelConfig = Field(default_factory=PanelConfig)
+    placement: PlacementConfig = Field(default_factory=PlacementConfig)
     milling: MillingConfig = Field(default_factory=MillingConfig)
     cutout: CutoutConfig = Field(default_factory=CutoutConfig)
     offsets: OffsetConfig = Field(default_factory=OffsetConfig)

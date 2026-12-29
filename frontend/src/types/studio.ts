@@ -67,20 +67,6 @@ export interface MillingConfig {
   optimize_tsp: boolean;
 }
 
-export interface HeightMapGrid {
-  x_coords: number[];
-  y_coords: number[];
-  z_matrix: number[][];
-}
-
-export interface GcodeStats {
-  lines: number;
-  rapid_mm: number;
-  cut_mm: number;
-  plunges: number;
-  estimated_seconds: number;
-}
-
 export interface CustomTab {
   edge: "bottom" | "top" | "left" | "right" | "divider_h" | "divider_v";
   position_mm: number;
@@ -97,6 +83,23 @@ export interface CutoutConfig {
   feed_xy_mm_min: number;
   feed_z_mm_min: number;
   custom_tabs: CustomTab[];
+}
+
+export type PlacementAnchor =
+  | "center_screws"
+  | "bottom_right"
+  | "bottom_left"
+  | "top_right"
+  | "top_left"
+  | "custom";
+
+export interface PlacementConfig {
+  rotation_deg: number;
+  mirror_x: boolean;
+  mirror_y: boolean;
+  anchor: PlacementAnchor;
+  custom_x_mm: number; // Left edge X in CNC coords when anchor === "custom"
+  custom_y_mm: number; // Bottom edge Y in CNC coords when anchor === "custom"
 }
 
 export interface OffsetConfig {
@@ -130,6 +133,27 @@ export interface AutolevelConfig {
   max_segment_mm: number;
 }
 
+export interface BlockTransform {
+  dx: number;
+  dy: number;
+  rotate_deg: number;
+  inverted: boolean;
+  deleted: boolean;
+}
+
+export interface CustomDrill {
+  id: string;
+  x: number;
+  y: number;
+  drill_mm: number;
+}
+
+export interface DrillEdits {
+  deleted_indices: number[];
+  added_drills: CustomDrill[];
+  diameter_overrides: Record<number, number>;
+}
+
 export interface StageConfig {
   generate_stage0_test_hole: boolean;
   test_hole_xy: [number, number] | null;
@@ -137,18 +161,36 @@ export interface StageConfig {
   generate_staged_drills: boolean;
   generate_staged_milling: boolean;
   disabled_block_ids: number[];
+  block_transforms?: Record<number, BlockTransform>;
+  block_order?: number[];
+  drill_edits?: DrillEdits;
 }
 
 export interface JobConfig {
   machine: MachineProfile;
   upgrade: UpgradeRules;
   panel: PanelConfig;
+  placement?: PlacementConfig;
   milling: MillingConfig;
   cutout: CutoutConfig;
   offsets: OffsetConfig;
   orient: OrientConfig;
   autolevel: AutolevelConfig;
   staging: StageConfig;
+}
+
+export interface HeightMapGrid {
+  x_coords: number[];
+  y_coords: number[];
+  z_matrix: number[][];
+}
+
+export interface GcodeStats {
+  lines: number;
+  rapid_mm: number;
+  cut_mm: number;
+  plunges: number;
+  estimated_seconds: number;
 }
 
 export interface ParsedBoard {
@@ -202,8 +244,43 @@ export interface PreviewBlock {
   id: number;
   name: string;
   enabled: boolean;
+  deleted?: boolean;
+  inverted?: boolean;
   bbox: [number, number, number, number];
   points: [number, number][];
+}
+
+export interface ClearanceProblem {
+  x: number;
+  y: number;
+  gap_mm: number;
+  net_a: string;
+  net_b: string;
+  layer: string;
+}
+
+export interface CopperTrackOverlay {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  width: number;
+  net: string;
+}
+
+export interface PadOverlay {
+  index: number;
+  ref: string;
+  pad: string;
+  net: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  drill: number;
+  shape: string;
+  angle: number;
+  deleted?: boolean;
 }
 
 export interface GenerateResponse {
@@ -217,5 +294,10 @@ export interface GenerateResponse {
     face1_blocks: PreviewBlock[];
     face2_blocks: PreviewBlock[];
     drill_points_face1: [number, number][];
+    pad_overlays_face1?: PadOverlay[];
+    pad_overlays_face2?: PadOverlay[];
+    copper_tracks_face1?: CopperTrackOverlay[];
+    copper_tracks_face2?: CopperTrackOverlay[];
+    clearance_problems?: ClearanceProblem[];
   };
 }
