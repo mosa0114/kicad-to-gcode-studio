@@ -174,6 +174,54 @@ export interface CustomCopperTrack {
   net: string;
 }
 
+export interface CustomCopperPad {
+  id: string;
+  face: "face1" | "face2";
+  x: number;
+  y: number;
+  w_mm: number;
+  h_mm: number;
+  drill_mm: number;
+  shape: "circle" | "rect" | "oval";
+  net: string;
+}
+
+export interface CustomCopperZone {
+  id: string;
+  face: "face1" | "face2";
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  net: string;
+}
+
+export interface CopperWipeArea {
+  id: string;
+  face: "face1" | "face2";
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  tool_diameter_mm: number;
+  angle_deg: number;
+  clear_all_copper: boolean; // true = wipe EVERYTHING (e.g. WiFi antenna keepout), false = rub-out only non-trace dead copper
+}
+
+export interface ClonedBlock {
+  id: number;
+  face: "face1" | "face2";
+  name: string;
+  points: [number, number][];
+}
+
+export interface BoardClone {
+  id: string;
+  offset_x_mm: number;
+  offset_y_mm: number;
+  rotation_deg: number;
+}
+
 export interface ScissorsCut {
   id: string;
   face: "face1" | "face2";
@@ -186,6 +234,11 @@ export interface ScissorsCut {
 
 export interface CopperEdits {
   added_tracks: CustomCopperTrack[];
+  added_pads?: CustomCopperPad[];
+  added_zones?: CustomCopperZone[];
+  wipe_areas?: CopperWipeArea[];
+  cloned_blocks?: ClonedBlock[];
+  board_clones?: BoardClone[];
   deleted_track_indices: number[];
   widened_tracks: Record<number, number>; // track index -> extra width in mm
   scissors_cuts: ScissorsCut[];

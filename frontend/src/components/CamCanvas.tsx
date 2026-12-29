@@ -19,6 +19,9 @@ export type CanvasMode =
   | "pick_test_hole"
   | "add_tab"
   | "draw_trace"
+  | "add_pad"
+  | "add_zone"
+  | "wipe_copper"
   | "edit_copper"
   | "scissors_cut";
 
@@ -47,6 +50,7 @@ interface CamCanvasProps {
   liveProbePoint?: [number, number] | null;
   simToolPos?: [number, number] | null;
   drawTraceWidthMm?: number;
+  addPadDiaMm?: number;
   onSelectBlocks: (ids: number[]) => void;
   onToggleBlockSelect: (blockId: number) => void;
   onMoveBoardCustomXY: (newXMin: number, newYMin: number) => void;
@@ -56,6 +60,9 @@ interface CamCanvasProps {
   onAddCustomTab: (tab: CustomTab) => void;
   onDeleteCustomTab: (tabIndex: number) => void;
   onAddCustomTrack?: (x1: number, y1: number, x2: number, y2: number) => void;
+  onAddCustomPad?: (x: number, y: number) => void;
+  onAddCustomZone?: (x1: number, y1: number, x2: number, y2: number) => void;
+  onAddWipeArea?: (x1: number, y1: number, x2: number, y2: number) => void;
   onToggleDeleteTrack?: (trackIndex: number) => void;
   onWidenTrack?: (trackIndex: number) => void;
   onScissorsCut?: (x1: number, y1: number, x2: number, y2: number) => void;
@@ -86,6 +93,7 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
   liveProbePoint,
   simToolPos,
   drawTraceWidthMm = 1.0,
+  addPadDiaMm = 2.2,
   onSelectBlocks,
   onToggleBlockSelect,
   onMoveBoardCustomXY,
@@ -95,6 +103,9 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
   onAddCustomTab,
   onDeleteCustomTab,
   onAddCustomTrack,
+  onAddCustomPad,
+  onAddCustomZone,
+  onAddWipeArea,
   onToggleDeleteTrack,
   onWidenTrack,
   onScissorsCut,
@@ -111,6 +122,7 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
   const [marquee, setMarquee] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   const [traceStart, setTraceStart] = useState<[number, number] | null>(null);
   const [scissorsDrag, setScissorsDrag] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const [rectDrag, setRectDrag] = useState<{ x0: number; y0: number; x1: number; y1: number; kind: "zone" | "wipe" } | null>(null);
 
   const panRef = useRef<{ active: boolean; sx: number; sy: number; ox: number; oy: number }>({
     active: false, sx: 0, sy: 0, ox: 0, oy: 0,
@@ -120,6 +132,7 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
   });
   const marqueeStartRef = useRef<{ active: boolean; sx: number; sy: number }>({ active: false, sx: 0, sy: 0 });
   const scissorsStartRef = useRef<{ active: boolean; sx: number; sy: number }>({ active: false, sx: 0, sy: 0 });
+  const rectStartRef = useRef<{ active: boolean; sx: number; sy: number; kind: "zone" | "wipe" }>({ active: false, sx: 0, sy: 0, kind: "zone" });
 
   useEffect(() => {
     const el = containerRef.current;
@@ -241,9 +254,33 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
         ctx.fillText(label, labelX, py - 10);
       }
 
-      // Realistic Copper Traces & Pads Preview (auto-shown in draw_trace / edit_copper modes too!)
-      if (showCopperView || mode === "draw_trace" || mode === "edit_copper") {
+      // Realistic Copper Traces, Pads & Custom Solid Copper Zones
+      if (showCopperView || mode === "draw_trace" || mode === "edit_copper" || mode === "add_pad" || mode === "add_zone" || mode === "wipe_copper") {
         ctx.save();
+        // Custom Solid Copper Zones
+        for (const z of config.staging.copper_edits?.added_zones || []) {
+          if (z.face !== activeFace) continue;
+          const [zx0, zy1] = cncToScreen(Math.min(z.x1, z.x2), Math.min(z.y1, z.y2), vp);
+          const [zx1, zy0] = cncToScreen(Math.max(z.x1, z.x2), Math.max(z.y1, z.y2), vp);
+          ctx.fillStyle = "rgba(217, 119, 6, 0.72)";
+          ctx.strokeStyle = "#fbbf24";
+          ctx.lineWidth = 1;
+          ctx.fillRect(zx0, zy0, zx1 - zx0, zy1 - zy0);
+          ctx.strokeRect(zx0, zy0, zx1 - zx0, zy1 - zy0);
+        }
+        // Copper Wipe / Rub-Out Area Boxes
+        for (const w of config.staging.copper_edits?.wipe_areas || []) {
+          if (w.face !== activeFace) continue;
+          const [wx0, wy1] = cncToScreen(Math.min(w.x1, w.x2), Math.min(w.y1, w.y2), vp);
+          const [wx1, wy0] = cncToScreen(Math.max(w.x1, w.x2), Math.max(w.y1, w.y2), vp);
+          ctx.fillStyle = "rgba(217, 70, 239, 0.14)";
+          ctx.strokeStyle = "#e879f9";
+          ctx.setLineDash([5, 4]);
+          ctx.lineWidth = 1.4;
+          ctx.fillRect(wx0, wy0, wx1 - wx0, wy1 - wy0);
+          ctx.strokeRect(wx0, wy0, wx1 - wx0, wy1 - wy0);
+        }
+        ctx.setLineDash([]);
         ctx.lineCap = "round";
         for (const tr of copperTracks) {
           const [x1, y1] = cncToScreen(tr.x1, tr.y1, vp);
@@ -480,6 +517,30 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
       ctx.restore();
     }
 
+    // 7a-3. Live Ghost Preview for Add Pad / Add Copper Zone / Area Copper Wipe
+    if (mode === "add_pad" && cursorCnc) {
+      const [px, py] = cncToScreen(cursorCnc[0], cursorCnc[1], vp);
+      const r = Math.max(4, (addPadDiaMm / 2) * vp.scale);
+      ctx.save();
+      ctx.fillStyle = "rgba(251, 191, 36, 0.45)";
+      ctx.strokeStyle = "#fbbf24";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(px, py, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.restore();
+    }
+    if (rectDrag) {
+      const rx = Math.min(rectDrag.x0, rectDrag.x1), ry = Math.min(rectDrag.y0, rectDrag.y1);
+      const rw = Math.abs(rectDrag.x1 - rectDrag.x0), rh = Math.abs(rectDrag.y1 - rectDrag.y0);
+      ctx.save();
+      ctx.fillStyle = rectDrag.kind === "zone" ? "rgba(251, 191, 36, 0.28)" : "rgba(217, 70, 239, 0.25)";
+      ctx.strokeStyle = rectDrag.kind === "zone" ? "#fbbf24" : "#e879f9";
+      ctx.lineWidth = 1.8;
+      if (rectDrag.kind === "wipe") ctx.setLineDash([5, 4]);
+      ctx.fillRect(rx, ry, rw, rh);
+      ctx.strokeRect(rx, ry, rw, rh);
+      ctx.restore();
+    }
+
     // 7b. Live Probing Point Indicator (during Live Copper Autolevel Scan)
     if (liveProbePoint) {
       const [px, py] = cncToScreen(liveProbePoint[0], liveProbePoint[1], vp);
@@ -520,7 +581,7 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
     size, vp, config, plan, face1Blocks, face2Blocks, nccBlocks, drillPoints, padOverlays, copperTracks,
     clearanceProblems, heightmap, showHeatmap, showCopperView, showRapids, showProblems,
     activeFace, showDrills, showCutout, mode, selectedBlockIds, scrubIndex, rulerPts, cursorCnc, marquee,
-    spindlePos, liveProbePoint, simToolPos, traceStart, drawTraceWidthMm, scissorsDrag,
+    spindlePos, liveProbePoint, simToolPos, traceStart, drawTraceWidthMm, addPadDiaMm, scissorsDrag, rectDrag,
   ]);
 
   const handleWheel = (e: React.WheelEvent) => {
@@ -550,6 +611,12 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
     }
     if (mode === "scissors_cut") {
       scissorsStartRef.current = { active: true, sx, sy };
+    }
+    if (mode === "add_zone") {
+      rectStartRef.current = { active: true, sx, sy, kind: "zone" };
+    }
+    if (mode === "wipe_copper") {
+      rectStartRef.current = { active: true, sx, sy, kind: "wipe" };
     }
   };
 
@@ -587,6 +654,10 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
       setScissorsDrag({ x0: scissorsStartRef.current.sx, y0: scissorsStartRef.current.sy, x1: sx, y1: sy });
       return;
     }
+    if (rectStartRef.current.active) {
+      setRectDrag({ x0: rectStartRef.current.sx, y0: rectStartRef.current.sy, x1: sx, y1: sy, kind: rectStartRef.current.kind });
+      return;
+    }
 
     // Hover pad inspector
     let found: PadOverlay | null = null;
@@ -620,8 +691,21 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
       }
       setScissorsDrag(null);
     }
+    if (rectStartRef.current.active && rectDrag) {
+      const [c0x, c0y] = screenToCnc(Math.min(rectDrag.x0, rectDrag.x1), Math.max(rectDrag.y0, rectDrag.y1), vp);
+      const [c1x, c1y] = screenToCnc(Math.max(rectDrag.x0, rectDrag.x1), Math.min(rectDrag.y0, rectDrag.y1), vp);
+      if (Math.abs(c1x - c0x) > 0.8 && Math.abs(c1y - c0y) > 0.8) {
+        if (rectDrag.kind === "zone") {
+          onAddCustomZone?.(Number(c0x.toFixed(3)), Number(c0y.toFixed(3)), Number(c1x.toFixed(3)), Number(c1y.toFixed(3)));
+        } else {
+          onAddWipeArea?.(Number(c0x.toFixed(3)), Number(c0y.toFixed(3)), Number(c1x.toFixed(3)), Number(c1y.toFixed(3)));
+        }
+      }
+      setRectDrag(null);
+    }
     marqueeStartRef.current.active = false;
     scissorsStartRef.current.active = false;
+    rectStartRef.current.active = false;
   };
 
   const handleClick = (e: React.MouseEvent) => {
@@ -641,6 +725,11 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
         onAddCustomTrack?.(traceStart[0], traceStart[1], Number(cx.toFixed(3)), Number(cy.toFixed(3)));
         setTraceStart(null);
       }
+      return;
+    }
+
+    if (mode === "add_pad") {
+      onAddCustomPad?.(Number(cx.toFixed(3)), Number(cy.toFixed(3)));
       return;
     }
 

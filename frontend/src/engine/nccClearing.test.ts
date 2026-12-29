@@ -65,4 +65,36 @@ describe("v5.0 World-Class Copper Editor, Scissors Cut, NCC Rub-Out & Workshop R
     expect(proj.files["PCB_Workshop_Report.html"]).toContain("تقرير هندسي ودليل تشغيل CNC");
     expect(proj.files["05_Copper_Clearing_NCC_RubOut.nc"]).not.toMatch(/\bM0?6\b/);
   });
+
+  it("supports Copy/Paste Board Clones, Added Pads+Drills, Solid Copper Zones, Selective Copper Wipe & Cloned Blocks", () => {
+    const proj = createBrowserProject("demo.kicad_pcb", SAMPLE_KICAD_PCB);
+    const baseRes = generateBrowserProject(proj, proj.config);
+    const baseDrills = baseRes.preview.drill_points_face1.length;
+
+    const cfg = {
+      ...proj.config,
+      staging: {
+        ...proj.config.staging,
+        copper_edits: {
+          added_tracks: [],
+          added_pads: [{ id: "p1", face: "face1" as const, x: -120, y: 80, w_mm: 2.4, h_mm: 2.4, drill_mm: 1.0, shape: "circle" as const, net: "+3.3V" }],
+          added_zones: [{ id: "z1", face: "face1" as const, x1: -175, y1: 65, x2: -155, y2: 80, net: "GND" }],
+          wipe_areas: [{ id: "w1", face: "face1" as const, x1: -145, y1: 95, x2: -125, y2: 110, tool_diameter_mm: 0.8, angle_deg: 45, clear_all_copper: true }],
+          cloned_blocks: [{ id: 25001, face: "face1" as const, name: "Pasted_01", points: [[-110, 60], [-100, 60], [-100, 70], [-110, 60]] as [number, number][] }],
+          board_clones: [{ id: "bc1", offset_x_mm: 0, offset_y_mm: 55, rotation_deg: 0 }],
+          deleted_track_indices: [],
+          widened_tracks: {},
+          scissors_cuts: [],
+        },
+      },
+    };
+    const res = generateBrowserProject(proj, cfg);
+    // Board clone doubles all drills + 1 added custom pad drill!
+    expect(res.preview.drill_points_face1.length).toBe((baseDrills + 1) * 2);
+    // Selective copper wipe generates NCC clearing file automatically!
+    expect(res.generated_files).toContain("05_Copper_Clearing_NCC_RubOut.nc");
+    expect((res.preview.ncc_blocks_face1 ?? []).length).toBeGreaterThan(5);
+    // Pasted block exists in face1_blocks
+    expect(res.preview.face1_blocks.some((b) => b.name.includes("Pasted_01") || b.id === 25001)).toBe(true);
+  });
 });

@@ -139,6 +139,41 @@ export function generateNccRubOutBlocks(
   return blocks;
 }
 
+/**
+ * Selective Area Copper Wipe / Rub-Out (FlatCAM Paint Area / CopperCAM Rub-Out Box):
+ * Clears copper inside user-drawn rectangle(s). If `clearAllCopper` is true, wipes the entire
+ * box (e.g. WiFi antenna keepout or removing dead pads/tracks); if false, preserves tracks/pads.
+ */
+export function generateSelectiveWipeBlocks(
+  areas: Array<{
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+    tool_diameter_mm: number;
+    angle_deg: number;
+    clear_all_copper: boolean;
+  }>,
+  copperKeepoutPolys: Poly[],
+  overlapPct = 25
+): PreviewBlock[] {
+  const out: PreviewBlock[] = [];
+  let seq = 8000;
+  for (const a of areas) {
+    const x0 = Math.min(a.x1, a.x2);
+    const y0 = Math.min(a.y1, a.y2);
+    const x1 = Math.max(a.x1, a.x2);
+    const y1 = Math.max(a.y1, a.y2);
+    if (x1 - x0 < 0.8 || y1 - y0 < 0.8) continue;
+    const keepouts = a.clear_all_copper ? [] : copperKeepoutPolys;
+    const segs = generateNccRubOutBlocks([x0, y0, x1, y1], keepouts, a.tool_diameter_mm, overlapPct, a.angle_deg, 0.15);
+    for (const s of segs) {
+      out.push({ ...s, id: seq++, name: `Wipe_${String(out.length).padStart(3, "0")}` });
+    }
+  }
+  return out;
+}
+
 /** Line-segment intersection check returning parameter t in [0,1] along AB if AB intersects CD. */
 function segmentIntersectT(
   ax: number,

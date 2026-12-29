@@ -43,6 +43,8 @@ import {
   CheckCircle2,
   AlertTriangle,
   Sparkles,
+  Copy,
+  ClipboardPaste,
 } from "lucide-react";
 import type {
   BlockTransform,
@@ -122,7 +124,14 @@ export default function App() {
   const [customDrillDia, setCustomDrillDia] = useState<number>(1.0);
   const [drawTraceWidth, setDrawTraceWidth] = useState<number>(1.0);
   const [drawTraceNet, setDrawTraceNet] = useState<string>("+3.3V");
+  const [addPadDia, setAddPadDia] = useState<number>(2.2);
+  const [addPadDrill, setAddPadDrill] = useState<number>(1.0);
+  const [addPadShape, setAddPadShape] = useState<"circle" | "rect" | "oval">("circle");
+  const [wipeToolDia, setWipeToolDia] = useState<number>(0.8);
+  const [wipeClearAll, setWipeClearAll] = useState<boolean>(true);
   const [scissorsGap, setScissorsGap] = useState<number>(1.0);
+  const [clipboardBlocks, setClipboardBlocks] = useState<Array<{ name: string; points: [number, number][] }>>([]);
+  const [boardCopied, setBoardCopied] = useState<boolean>(false);
   const [heightmap, setHeightmap] = useState<HeightMapGrid | null>(null);
   const [showHeatmap, setShowHeatmap] = useState(true);
   const [inspectFile, setInspectFile] = useState<{ name: string; content: string } | null>(null);
@@ -237,11 +246,82 @@ export default function App() {
     notify(`تم حذف ${count} مسار (Ctrl+Z للتراجع)`);
   };
 
+  const handleCopySelection = () => {
+    if (!config || !result) return;
+    if (selectedBlockIds.length > 0) {
+      const blocks = activeFace === "face1" ? result.preview.face1_blocks : result.preview.face2_blocks;
+      const picked = blocks
+        .filter((b) => selectedBlockIds.includes(b.id) && !b.deleted && b.points.length >= 2)
+        .map((b) => ({ name: b.name, points: b.points.map(([x, y]) => [x, y] as [number, number]) }));
+      setClipboardBlocks(picked);
+      setBoardCopied(false);
+      notify(`تم نسخ ${picked.length} مسار — اضغط لصق أو Ctrl+V`);
+    } else {
+      setClipboardBlocks([]);
+      setBoardCopied(true);
+      notify("تم نسخ اللوحة كاملة — اضغط لصق أو Ctrl+V لإضافة نسخة جديدة");
+    }
+  };
+
+  const handlePasteSelection = () => {
+    if (!config || !result) return;
+    const cur = config.staging.copper_edits || { added_tracks: [], deleted_track_indices: [], widened_tracks: {}, scissors_cuts: [] };
+    if (clipboardBlocks.length > 0) {
+      const existing = cur.cloned_blocks || [];
+      const baseId = 20000 + existing.length * 100 + Date.now() % 1000;
+      const shift = 6.0;
+      const pasted = clipboardBlocks.map((cb, idx) => ({
+        id: baseId + idx,
+        face: activeFace,
+        name: `${cb.name}_Copy`,
+        points: cb.points.map(([x, y]) => [Number((x + shift).toFixed(4)), Number((y + shift).toFixed(4))] as [number, number]),
+      }));
+      updateConfig(
+        { ...config, staging: { ...config.staging, copper_edits: { ...cur, cloned_blocks: [...existing, ...pasted] } } },
+        true
+      );
+      setSelectedBlockIds(pasted.map((p) => p.id));
+      notify(`تم لصق ${pasted.length} مسار (إزاحة +${shift}mm)`);
+    } else {
+      handleCloneWholeBoard();
+    }
+  };
+
+  const handleCloneWholeBoard = () => {
+    if (!config || !result) return;
+    const cur = config.staging.copper_edits || { added_tracks: [], deleted_track_indices: [], widened_tracks: {}, scissors_cuts: [] };
+    const existing = cur.board_clones || [];
+    const bw = result.plan.board_width_mm;
+    const bh = result.plan.board_height_mm;
+    // Smart auto-placement: place vertically above if fits, otherwise offset to the side
+    const [wx0, wy0, wx1, wy1] = result.plan.work_bbox;
+    const stockH = config.machine.stock_height_mm;
+    const canStackY = wy1 + bh + 6 <= stockH - 4;
+    const idx = existing.length + 1;
+    const offX = canStackY ? 0 : Number(((bw + 6) * (idx % 2 === 1 ? 1 : -1)).toFixed(2));
+    const offY = canStackY ? Number(((bh + 6) * idx).toFixed(2)) : 0;
+    const nextClones = [...existing, { id: `bc_${Date.now()}`, offset_x_mm: offX, offset_y_mm: offY, rotation_deg: 0 }];
+    updateConfig(
+      { ...config, staging: { ...config.staging, copper_edits: { ...cur, board_clones: nextClones } } },
+      true
+    );
+    notify(`تم نسخ ولصق نسخة جديدة من اللوحة (#${nextClones.length}) عند (${wx0 + offX > -300 ? offX : offX}, ${offY})`);
+  };
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.shiftKey) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
+        e.preventDefault();
+        handleCopySelection();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") {
+        e.preventDefault();
+        handlePasteSelection();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d") {
+        e.preventDefault();
+        handleCloneWholeBoard();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.shiftKey) {
         e.preventDefault();
         handleUndo();
       } else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "y" || (e.shiftKey && e.key.toLowerCase() === "z"))) {
@@ -442,6 +522,11 @@ export default function App() {
   const ar = lang === "ar";
   const hasCopperEdits =
     copperEdits.added_tracks.length > 0 ||
+    (copperEdits.added_pads?.length ?? 0) > 0 ||
+    (copperEdits.added_zones?.length ?? 0) > 0 ||
+    (copperEdits.wipe_areas?.length ?? 0) > 0 ||
+    (copperEdits.cloned_blocks?.length ?? 0) > 0 ||
+    (copperEdits.board_clones?.length ?? 0) > 0 ||
     copperEdits.deleted_track_indices.length > 0 ||
     copperEdits.scissors_cuts.length > 0 ||
     Object.keys(copperEdits.widened_tracks).length > 0;
@@ -734,6 +819,47 @@ export default function App() {
                                 </button>
                               ))}
                             </div>
+                          </div>
+
+                          {/* Copy & Paste Board Clones (Free Placement!) */}
+                          <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 10 }}>
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                              <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                                {ar ? `نسخ ولصق اللوحة (${(copperEdits.board_clones || []).length})` : `Board Clones (${(copperEdits.board_clones || []).length})`}
+                              </span>
+                              <button className="btn btn-sm" onClick={handleCloneWholeBoard}>
+                                <Copy size={12} /> {ar ? "نسخ ولصق (+1)" : "Duplicate (+1)"}
+                              </button>
+                            </div>
+                            {(copperEdits.board_clones || []).map((bc, bIdx) => (
+                              <div key={bc.id} style={{ background: "var(--bg-input)", padding: 6, borderRadius: 7, marginBottom: 5, display: "grid", gridTemplateColumns: "1fr 1fr 64px auto", gap: 4, alignItems: "center" }}>
+                                <label className="field" style={{ fontSize: 10 }}>ΔX
+                                  <input type="number" step="1" value={bc.offset_x_mm} onChange={(e) => {
+                                    const next = [...(copperEdits.board_clones || [])];
+                                    next[bIdx] = { ...bc, offset_x_mm: Number(e.target.value) };
+                                    updateConfig({ ...config, staging: { ...config.staging, copper_edits: { ...copperEdits, board_clones: next } } }, true);
+                                  }} />
+                                </label>
+                                <label className="field" style={{ fontSize: 10 }}>ΔY
+                                  <input type="number" step="1" value={bc.offset_y_mm} onChange={(e) => {
+                                    const next = [...(copperEdits.board_clones || [])];
+                                    next[bIdx] = { ...bc, offset_y_mm: Number(e.target.value) };
+                                    updateConfig({ ...config, staging: { ...config.staging, copper_edits: { ...copperEdits, board_clones: next } } }, true);
+                                  }} />
+                                </label>
+                                <label className="field" style={{ fontSize: 10 }}>Rot°
+                                  <input type="number" step="90" value={bc.rotation_deg} onChange={(e) => {
+                                    const next = [...(copperEdits.board_clones || [])];
+                                    next[bIdx] = { ...bc, rotation_deg: Number(e.target.value) };
+                                    updateConfig({ ...config, staging: { ...config.staging, copper_edits: { ...copperEdits, board_clones: next } } }, true);
+                                  }} />
+                                </label>
+                                <button className="btn btn-ghost btn-sm" style={{ padding: 4 }} onClick={() => {
+                                  const next = (copperEdits.board_clones || []).filter((_, i) => i !== bIdx);
+                                  updateConfig({ ...config, staging: { ...config.staging, copper_edits: { ...copperEdits, board_clones: next } } }, true);
+                                }}><Trash2 size={12} /></button>
+                              </div>
+                            ))}
                           </div>
                         </div>
                       )}
@@ -1238,6 +1364,7 @@ export default function App() {
                   liveProbePoint={liveProbePoint}
                   simToolPos={simToolPos}
                   drawTraceWidthMm={drawTraceWidth}
+                  addPadDiaMm={addPadDia}
                   onSelectBlocks={setSelectedBlockIds}
                   onToggleBlockSelect={(id) => setSelectedBlockIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))}
                   onMoveBoardCustomXY={(nx, ny) => updatePlacement({ anchor: "custom", custom_x_mm: nx, custom_y_mm: ny }, true, false)}
@@ -1246,6 +1373,30 @@ export default function App() {
                     const added = [...cur.added_tracks, { id: `tr_${Date.now()}`, face: activeFace, x1, y1, x2, y2, width_mm: drawTraceWidth, net: drawTraceNet }];
                     updateConfig({ ...config, staging: { ...config.staging, copper_edits: { ...cur, added_tracks: added } } }, true);
                     notify(`تم رسم مسار نحاس (${drawTraceWidth}mm / ${drawTraceNet})`);
+                  }}
+                  onAddCustomPad={(x, y) => {
+                    const cur = config.staging.copper_edits || { added_tracks: [], deleted_track_indices: [], widened_tracks: {}, scissors_cuts: [] };
+                    const pads = [
+                      ...(cur.added_pads || []),
+                      { id: `pad_${Date.now()}`, face: activeFace, x, y, w_mm: addPadDia, h_mm: addPadDia, drill_mm: addPadDrill, shape: addPadShape, net: drawTraceNet },
+                    ];
+                    updateConfig({ ...config, staging: { ...config.staging, copper_edits: { ...cur, added_pads: pads } } }, true);
+                    notify(`تمت إضافة بادة نحاس ${addPadDia}mm (ثقب ${addPadDrill}mm)`);
+                  }}
+                  onAddCustomZone={(x1, y1, x2, y2) => {
+                    const cur = config.staging.copper_edits || { added_tracks: [], deleted_track_indices: [], widened_tracks: {}, scissors_cuts: [] };
+                    const zones = [...(cur.added_zones || []), { id: `zn_${Date.now()}`, face: activeFace, x1, y1, x2, y2, net: drawTraceNet }];
+                    updateConfig({ ...config, staging: { ...config.staging, copper_edits: { ...cur, added_zones: zones } } }, true);
+                    notify(`تمت إضافة منطقة نحاس (${Math.abs(x2 - x1).toFixed(1)}×${Math.abs(y2 - y1).toFixed(1)}mm)`);
+                  }}
+                  onAddWipeArea={(x1, y1, x2, y2) => {
+                    const cur = config.staging.copper_edits || { added_tracks: [], deleted_track_indices: [], widened_tracks: {}, scissors_cuts: [] };
+                    const wipes = [
+                      ...(cur.wipe_areas || []),
+                      { id: `wp_${Date.now()}`, face: activeFace, x1, y1, x2, y2, tool_diameter_mm: wipeToolDia, angle_deg: 45, clear_all_copper: wipeClearAll },
+                    ];
+                    updateConfig({ ...config, staging: { ...config.staging, copper_edits: { ...cur, wipe_areas: wipes } } }, true);
+                    notify(`تم تحديد منطقة مسح النحاس وتوليد مسارات التنظيف (${Math.abs(x2 - x1).toFixed(1)}×${Math.abs(y2 - y1).toFixed(1)}mm)`);
                   }}
                   onToggleDeleteTrack={(tIdx) => {
                     const cur = config.staging.copper_edits || { added_tracks: [], deleted_track_indices: [], widened_tracks: {}, scissors_cuts: [] };
@@ -1297,28 +1448,80 @@ export default function App() {
               {/* Contextual Action Pill Above Tool Dock (Shows ONLY what is relevant to current tool/selection!) */}
               {!view3D && (
                 <>
-                  {canvasMode === "select_block" && selectedBlockIds.length > 0 && (
+                  {canvasMode === "select_block" && (selectedBlockIds.length > 0 || clipboardBlocks.length > 0 || boardCopied) && (
                     <div className="floating-hud hud-context-pill">
-                      <span style={{ color: "var(--accent)", fontWeight: 600 }}>{selectedBlockIds.length} {ar ? "مسار محدد" : "selected"}</span>
-                      <button className="btn btn-danger btn-sm" onClick={handleDeleteSelectedBlocks}><Trash2 size={12} /> {ar ? "حذف" : "Delete"}</button>
-                      <button className="btn btn-sm" onClick={() => transformSelectedBlocks((c) => ({ ...c, inverted: !c.inverted }), "تم عكس الاتجاه")}><FlipHorizontal2 size={12} /> {ar ? "عكس" : "Invert"}</button>
-                      <button className="btn btn-sm" onClick={() => transformSelectedBlocks((c) => ({ ...c, rotate_deg: (c.rotate_deg + 15) % 360 }), "+15°")}><RotateCw size={12} /> +15°</button>
-                      <button className="btn btn-ghost btn-sm" onClick={() => setSelectedBlockIds([])}><X size={12} /></button>
+                      {selectedBlockIds.length > 0 && (
+                        <>
+                          <span style={{ color: "var(--accent)", fontWeight: 600 }}>{selectedBlockIds.length} {ar ? "محدد" : "sel"}</span>
+                          <button className="btn btn-sm" onClick={handleCopySelection} title="Ctrl+C"><Copy size={12} /> {ar ? "نسخ" : "Copy"}</button>
+                        </>
+                      )}
+                      {(clipboardBlocks.length > 0 || boardCopied) && (
+                        <button className="btn btn-primary btn-sm" onClick={handlePasteSelection} title="Ctrl+V"><ClipboardPaste size={12} /> {ar ? "لصق" : "Paste"}</button>
+                      )}
+                      {selectedBlockIds.length > 0 && (
+                        <>
+                          <button className="btn btn-danger btn-sm" onClick={handleDeleteSelectedBlocks}><Trash2 size={12} /> {ar ? "حذف" : "Delete"}</button>
+                          <button className="btn btn-sm" onClick={() => transformSelectedBlocks((c) => ({ ...c, inverted: !c.inverted }), "تم عكس الاتجاه")}><FlipHorizontal2 size={12} /> {ar ? "عكس" : "Invert"}</button>
+                          <button className="btn btn-sm" onClick={() => transformSelectedBlocks((c) => ({ ...c, rotate_deg: (c.rotate_deg + 15) % 360 }), "+15°")}><RotateCw size={12} /> +15°</button>
+                          <button className="btn btn-ghost btn-sm" onClick={() => setSelectedBlockIds([])}><X size={12} /></button>
+                        </>
+                      )}
                     </div>
                   )}
-                  {canvasMode === "draw_trace" && (
+
+                  {(canvasMode === "draw_trace" || canvasMode === "add_pad" || canvasMode === "add_zone") && (
                     <div className="floating-hud hud-context-pill">
-                      <span>{ar ? "انقر نقطتين لرسم مسار نحاس:" : "Click 2 points to draw copper:"}</span>
-                      <input type="number" step="0.1" value={drawTraceWidth} onChange={(e) => setDrawTraceWidth(Number(e.target.value) || 1.0)} style={{ width: 64, padding: "3px 6px" }} />
-                      <span style={{ fontSize: 11 }}>mm</span>
-                      <input type="text" dir="ltr" value={drawTraceNet} onChange={(e) => setDrawTraceNet(e.target.value)} style={{ width: 78, padding: "3px 6px" }} />
+                      <button className={`btn btn-sm ${canvasMode === "draw_trace" ? "btn-active" : ""}`} onClick={() => setCanvasMode("draw_trace")}>{ar ? "مسار" : "Trace"}</button>
+                      <button className={`btn btn-sm ${canvasMode === "add_pad" ? "btn-active" : ""}`} onClick={() => setCanvasMode("add_pad")}>{ar ? "بادة" : "Pad"}</button>
+                      <button className={`btn btn-sm ${canvasMode === "add_zone" ? "btn-active" : ""}`} onClick={() => setCanvasMode("add_zone")}>{ar ? "منطقة نحاس" : "Zone"}</button>
+                      <span className="dock-sep" />
+                      {canvasMode === "draw_trace" && (
+                        <>
+                          <span style={{ fontSize: 11 }}>{ar ? "العرض" : "W"}:</span>
+                          <input type="number" step="0.1" value={drawTraceWidth} onChange={(e) => setDrawTraceWidth(Number(e.target.value) || 1.0)} style={{ width: 58, padding: "3px 6px" }} />
+                        </>
+                      )}
+                      {canvasMode === "add_pad" && (
+                        <>
+                          <select value={addPadShape} onChange={(e) => setAddPadShape(e.target.value as any)} style={{ width: 72, padding: "3px 5px" }}>
+                            <option value="circle">{ar ? "دائري" : "Circle"}</option>
+                            <option value="rect">{ar ? "مربع" : "Rect"}</option>
+                            <option value="oval">{ar ? "بيضاوي" : "Oval"}</option>
+                          </select>
+                          <span style={{ fontSize: 11 }}>{ar ? "القطر" : "Dia"}:</span>
+                          <input type="number" step="0.2" value={addPadDia} onChange={(e) => setAddPadDia(Number(e.target.value) || 2.2)} style={{ width: 56, padding: "3px 6px" }} />
+                          <span style={{ fontSize: 11 }}>{ar ? "ثقب" : "Hole"}:</span>
+                          <input type="number" step="0.1" value={addPadDrill} onChange={(e) => setAddPadDrill(Number(e.target.value) || 0)} style={{ width: 52, padding: "3px 6px" }} />
+                        </>
+                      )}
+                      {canvasMode === "add_zone" && (
+                        <span style={{ fontSize: 11.5 }}>{ar ? "اسحب مستطيلاً لإضافة نحاس:" : "Drag box to add copper:"}</span>
+                      )}
+                      <input type="text" dir="ltr" value={drawTraceNet} onChange={(e) => setDrawTraceNet(e.target.value)} style={{ width: 72, padding: "3px 6px" }} title="Net Name" />
                     </div>
                   )}
-                  {canvasMode === "edit_copper" && (
+
+                  {(canvasMode === "wipe_copper" || canvasMode === "edit_copper") && (
                     <div className="floating-hud hud-context-pill">
-                      <span>{ar ? "انقر على أي مسار نحاسي لحذفه · Ctrl+Click لتعريضه +0.3mm" : "Click any copper trace to delete · Ctrl+Click to widen +0.3mm"}</span>
+                      <button className={`btn btn-sm ${canvasMode === "wipe_copper" ? "btn-active" : ""}`} onClick={() => setCanvasMode("wipe_copper")}>{ar ? "مسح منطقة (Rub-Out)" : "Wipe Area"}</button>
+                      <button className={`btn btn-sm ${canvasMode === "edit_copper" ? "btn-active" : ""}`} onClick={() => setCanvasMode("edit_copper")}>{ar ? "حذف/تعريض مسار" : "Erase Trace"}</button>
+                      <span className="dock-sep" />
+                      {canvasMode === "wipe_copper" ? (
+                        <>
+                          <span style={{ fontSize: 11 }}>{ar ? "ريشة" : "Bit"}:</span>
+                          <input type="number" step="0.1" value={wipeToolDia} onChange={(e) => setWipeToolDia(Number(e.target.value) || 0.8)} style={{ width: 54, padding: "3px 6px" }} />
+                          <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11.5, cursor: "pointer" }}>
+                            <input type="checkbox" checked={wipeClearAll} onChange={(e) => setWipeClearAll(e.target.checked)} />
+                            {ar ? "مسح كامل النحاس" : "Wipe All"}
+                          </label>
+                        </>
+                      ) : (
+                        <span style={{ fontSize: 11.5 }}>{ar ? "انقر لحذف مسار · Ctrl+Click لتعريضه +0.3mm" : "Click to delete · Ctrl+Click to widen +0.3mm"}</span>
+                      )}
                     </div>
                   )}
+
                   {canvasMode === "scissors_cut" && (
                     <div className="floating-hud hud-context-pill">
                       <span>{ar ? "اسحب خطاً لقص المسارات · فتحة القص:" : "Drag across paths to cut · Gap:"}</span>
@@ -1335,7 +1538,16 @@ export default function App() {
                   )}
                   {canvasMode === "move_board" && (
                     <div className="floating-hud hud-context-pill">
-                      <span>{ar ? "اسحب اللوحة بالماوس إلى أي مكان على لوح النحاس" : "Drag the board freely anywhere on the copper bed"}</span>
+                      <span>{ar ? "اسحب اللوحة بالماوس" : "Drag board freely"}</span>
+                      <span className="dock-sep" />
+                      <button className="btn btn-primary btn-sm" onClick={handleCloneWholeBoard}>
+                        <Copy size={12} /> {ar ? "نسخ ولصق نسخة جديدة (+1)" : "Duplicate Board (+1)"}
+                      </button>
+                      {(copperEdits.board_clones?.length ?? 0) > 0 && (
+                        <button className="btn btn-danger btn-sm" onClick={() => updateConfig({ ...config, staging: { ...config.staging, copper_edits: { ...copperEdits, board_clones: [] } } }, true)}>
+                          {ar ? `حذف النسخ (${copperEdits.board_clones!.length})` : `Clear (${copperEdits.board_clones!.length})`}
+                        </button>
+                      )}
                     </div>
                   )}
                 </>
@@ -1343,18 +1555,18 @@ export default function App() {
 
               {/* Bottom-Center Floating Tool Dock (Figma / Shapr3D Style) */}
               <div className="floating-hud hud-bottom-dock">
-                <button className={`dock-btn ${!view3D && canvasMode === "select_block" ? "active" : ""}`} onClick={() => { setView3D(false); setCanvasMode("select_block"); }} title={ar ? "تحديد مسارات بالسحب" : "Box Select"}>
+                <button className={`dock-btn ${!view3D && canvasMode === "select_block" ? "active" : ""}`} onClick={() => { setView3D(false); setCanvasMode("select_block"); }} title={ar ? "تحديد ونسخ/لصق المسارات (Ctrl+C/V)" : "Select & Copy/Paste"}>
                   <MousePointer2 size={14} /> {ar ? "تحديد" : "Select"}
                 </button>
-                <button className={`dock-btn ${!view3D && canvasMode === "move_board" ? "active" : ""}`} onClick={() => { setView3D(false); setCanvasMode("move_board"); }} title={ar ? "تحريك اللوحة بالماوس" : "Move Board"}>
-                  <Move size={14} /> {ar ? "تحريك" : "Move"}
+                <button className={`dock-btn ${!view3D && canvasMode === "move_board" ? "active" : ""}`} onClick={() => { setView3D(false); setCanvasMode("move_board"); }} title={ar ? "تحريك ونسخ اللوحة" : "Move & Duplicate Board"}>
+                  <Move size={14} /> {ar ? "تحريك ونسخ" : "Move/Copy"}
                 </button>
                 <span className="dock-sep" />
-                <button className={`dock-btn ${!view3D && canvasMode === "draw_trace" ? "active" : ""}`} onClick={() => { setView3D(false); setCanvasMode("draw_trace"); }} title={ar ? "رسم مسار نحاس جديد" : "Draw Copper Trace"}>
-                  <PenTool size={14} /> {ar ? "رسم نحاس" : "Trace"}
+                <button className={`dock-btn ${!view3D && (canvasMode === "draw_trace" || canvasMode === "add_pad" || canvasMode === "add_zone") ? "active" : ""}`} onClick={() => { setView3D(false); setCanvasMode("draw_trace"); }} title={ar ? "إضافة نحاس: مسار / بادة / منطقة" : "Add Copper (Trace / Pad / Zone)"}>
+                  <PenTool size={14} /> {ar ? "إضافة نحاس" : "Add Copper"}
                 </button>
-                <button className={`dock-btn ${!view3D && canvasMode === "edit_copper" ? "active" : ""}`} onClick={() => { setView3D(false); setCanvasMode("edit_copper"); }} title={ar ? "حذف أو تعريض مسار نحاس" : "Delete/Widen Copper"}>
-                  <Eraser size={14} /> {ar ? "حذف نحاس" : "Erase"}
+                <button className={`dock-btn ${!view3D && (canvasMode === "wipe_copper" || canvasMode === "edit_copper") ? "active" : ""}`} onClick={() => { setView3D(false); setCanvasMode("wipe_copper"); }} title={ar ? "مسح منطقة نحاس (Rub-Out) أو حذف مسار" : "Wipe / Erase Copper"}>
+                  <Eraser size={14} /> {ar ? "مسح نحاس" : "Wipe"}
                 </button>
                 <button className={`dock-btn ${!view3D && canvasMode === "scissors_cut" ? "danger-active" : ""}`} onClick={() => { setView3D(false); setCanvasMode("scissors_cut"); }} title={ar ? "قص وفصل مسار بالمقص" : "Scissors Cut"}>
                   <Scissors size={14} /> {ar ? "مقص" : "Cut"}

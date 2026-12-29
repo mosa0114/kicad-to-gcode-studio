@@ -162,8 +162,61 @@ class ScissorsCut(BaseModel):
     gap_mm: float = 1.0
 
 
+class CustomCopperPad(BaseModel):
+    id: str
+    face: Literal["face1", "face2"] = "face1"
+    x: float
+    y: float
+    w_mm: float = 2.2
+    h_mm: float = 2.2
+    drill_mm: float = 1.0
+    shape: Literal["circle", "rect", "oval"] = "circle"
+    net: str = "CUSTOM"
+
+
+class CustomCopperZone(BaseModel):
+    id: str
+    face: Literal["face1", "face2"] = "face1"
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    net: str = "GND"
+
+
+class CopperWipeArea(BaseModel):
+    id: str
+    face: Literal["face1", "face2"] = "face1"
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    tool_diameter_mm: float = 0.8
+    angle_deg: float = 45.0
+    clear_all_copper: bool = True
+
+
+class ClonedBlock(BaseModel):
+    id: int
+    face: Literal["face1", "face2"] = "face1"
+    name: str
+    points: list[tuple[float, float]] = Field(default_factory=list)
+
+
+class BoardClone(BaseModel):
+    id: str
+    offset_x_mm: float = 10.0
+    offset_y_mm: float = 0.0
+    rotation_deg: float = 0.0
+
+
 class CopperEdits(BaseModel):
     added_tracks: list[CustomCopperTrack] = Field(default_factory=list)
+    added_pads: list[CustomCopperPad] = Field(default_factory=list)
+    added_zones: list[CustomCopperZone] = Field(default_factory=list)
+    wipe_areas: list[CopperWipeArea] = Field(default_factory=list)
+    cloned_blocks: list[ClonedBlock] = Field(default_factory=list)
+    board_clones: list[BoardClone] = Field(default_factory=list)
     deleted_track_indices: list[int] = Field(default_factory=list)
     widened_tracks: dict[int, float] = Field(default_factory=dict)
     scissors_cuts: list[ScissorsCut] = Field(default_factory=list)

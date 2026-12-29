@@ -31,7 +31,7 @@ import type {
 import { parseKicadPcbText, type RawBoardData, type RawPad, type RawTrack } from "./sexprKicad";
 import { applyBilinearAutolevel, calcVbitEffectiveWidth } from "./camMath";
 import { parseRawGcodeToBlocks, type ImportedGcodeProgram } from "./gcodeImport";
-import { applyScissorsCuts, generateNccRubOutBlocks } from "./nccClearing";
+import { applyScissorsCuts, generateNccRubOutBlocks, generateSelectiveWipeBlocks } from "./nccClearing";
 import { generateWorkshopReportHtml } from "./workshopReport";
 
 type Ring = [number, number][];
@@ -916,16 +916,82 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
       });
     }
 
-    if (nccCfg?.enabled && face === "face1") {
+    // Add user-placed custom copper pads (circle/rect/oval + optional drill)
+    for (const cp of copperEdits.added_pads || []) {
+      if (cp.face !== face) continue;
+      padOverlays.push({
+        index: -1,
+        ref: "CUSTOM",
+        pad: cp.id.slice(-3),
+        net: cp.net,
+        x: cp.x,
+        y: cp.y,
+        w: cp.w_mm,
+        h: cp.h_mm,
+        drill: cp.drill_mm,
+        shape: cp.shape,
+        angle: 0,
+      });
+    }
+
+    // Duplicate ENTIRE board pads & tracks for each free Board Clone (Copy & Paste Board!)
+    const boardClones = copperEdits.board_clones || [];
+    if (boardClones.length > 0) {
+      const basePadsSnap = [...padOverlays];
+      const baseTracksSnap = [...trackOverlays];
+      for (const bc of boardClones) {
+        const bRad = ((bc.rotation_deg || 0) * Math.PI) / 180;
+        const cB = Math.cos(bRad), sB = Math.sin(bRad);
+        const clonePt = (x: number, y: number): [number, number] => {
+          const rx = x - boardCenterX, ry = y - boardCenterY;
+          return [
+            Number((boardCenterX + rx * cB - ry * sB + bc.offset_x_mm).toFixed(4)),
+            Number((boardCenterY + rx * sB + ry * cB + bc.offset_y_mm).toFixed(4)),
+          ];
+        };
+        for (const bp of basePadsSnap) {
+          if (bp.deleted) continue;
+          const [nx, ny] = clonePt(bp.x, bp.y);
+          padOverlays.push({ ...bp, index: -1, ref: `${bp.ref}_CP`, x: nx, y: ny, angle: bp.angle + (bc.rotation_deg || 0) });
+        }
+        for (const bt of baseTracksSnap) {
+          if (bt.deleted) continue;
+          const [nx1, ny1] = clonePt(bt.x1, bt.y1);
+          const [nx2, ny2] = clonePt(bt.x2, bt.y2);
+          trackOverlays.push({ ...bt, index: -1, x1: nx1, y1: ny1, x2: nx2, y2: ny2 });
+        }
+      }
+    }
+
+    const faceZones = (copperEdits.added_zones || []).filter((z) => z.face === face);
+    const faceWipes = (copperEdits.wipe_areas || []).filter((w) => w.face === face);
+
+    const needKeepout = (nccCfg?.enabled || faceWipes.some((w) => !w.clear_all_copper)) && face === "face1";
+    const keepoutR = nccCfg?.enabled ? nccExpandR : 0.6;
+    if (needKeepout) {
       for (const po of padOverlays) {
         if (po.deleted) continue;
-        nccKeepoutPolys.push(makeCirclePoly(po.x, po.y, Math.max(po.w, po.h) / 2 + nccExpandR));
+        nccKeepoutPolys.push(makeCirclePoly(po.x, po.y, Math.max(po.w, po.h) / 2 + keepoutR));
       }
       for (const tr of trackOverlays) {
         if (tr.deleted) continue;
-        nccKeepoutPolys.push(makeCapsulePoly(tr.x1, tr.y1, tr.x2, tr.y2, tr.width / 2 + nccExpandR));
+        nccKeepoutPolys.push(makeCapsulePoly(tr.x1, tr.y1, tr.x2, tr.y2, tr.width / 2 + keepoutR));
+      }
+      for (const z of faceZones) {
+        const zx0 = Math.min(z.x1, z.x2) - keepoutR, zy0 = Math.min(z.y1, z.y2) - keepoutR;
+        const zx1 = Math.max(z.x1, z.x2) + keepoutR, zy1 = Math.max(z.y1, z.y2) + keepoutR;
+        nccKeepoutPolys.push([[[zx0, zy0], [zx1, zy0], [zx1, zy1], [zx0, zy1], [zx0, zy0]]]);
       }
     }
+
+    // Build full-wipe subtraction polygons if user wiped all copper in specific regions
+    const hardWipePolys: Poly[] = faceWipes
+      .filter((w) => w.clear_all_copper)
+      .map((w) => {
+        const wxA = Math.min(w.x1, w.x2), wyA = Math.min(w.y1, w.y2);
+        const wxB = Math.max(w.x1, w.x2), wyB = Math.max(w.y1, w.y2);
+        return [[[wxA, wyA], [wxB, wyA], [wxB, wyB], [wxA, wyB], [wxA, wyA]]] as Poly;
+      });
 
     for (let passIdx = 0; passIdx < passes; passIdx++) {
       const toolR = effDia / 2 + passIdx * stepover;
@@ -958,11 +1024,21 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
         addPoly(tr.net, makeCapsulePoly(tr.x1, tr.y1, tr.x2, tr.y2, tr.width / 2 + toolR));
       }
 
+      // Solid user-drawn Copper Zones / Pours
+      for (const z of faceZones) {
+        const zx0 = Math.min(z.x1, z.x2) - toolR, zy0 = Math.min(z.y1, z.y2) - toolR;
+        const zx1 = Math.max(z.x1, z.x2) + toolR, zy1 = Math.max(z.y1, z.y2) + toolR;
+        addPoly(z.net, [[[zx0, zy0], [zx1, zy0], [zx1, zy1], [zx0, zy1], [zx0, zy0]]]);
+      }
+
       for (const [, polys] of netPolys.entries()) {
         if (polys.length === 0) continue;
         let merged: ReturnType<typeof polygonClipping.union>;
         try {
           merged = polys.length === 1 ? [polys[0]] : polygonClipping.union(polys[0], ...polys.slice(1));
+          if (hardWipePolys.length > 0 && merged.length > 0) {
+            merged = polygonClipping.difference(merged, ...hardWipePolys);
+          }
         } catch {
           merged = polys;
         }
@@ -985,21 +1061,41 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
     }
 
     const ordered = cfg.milling.optimize_tsp && blocks.length > 1 ? optimizeTsp(blocks) : blocks;
+
+    // Append Ctrl+C / Ctrl+V pasted / cloned contour blocks AFTER TSP so they preserve their exact ID & name!
+    for (const cb of copperEdits.cloned_blocks || []) {
+      if (cb.face !== face || cb.points.length < 2) continue;
+      const xs = cb.points.map((pt) => pt[0]);
+      const ys = cb.points.map((pt) => pt[1]);
+      ordered.push({
+        id: cb.id,
+        name: cb.name,
+        enabled: true,
+        bbox: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)],
+        points: cb.points,
+      });
+    }
+
     let edited = face === "face1" ? applyBlockEdits(ordered, cfg) : ordered;
     const faceCuts = copperEdits.scissors_cuts.filter((sc) => sc.face === face);
     if (faceCuts.length > 0) {
       edited = applyScissorsCuts(edited, faceCuts);
     }
-    const nccBlocks =
-      nccCfg?.enabled && face === "face1"
-        ? generateNccRubOutBlocks(
-            plan.work_bbox,
-            nccKeepoutPolys,
-            nccCfg.tool_diameter_mm,
-            nccCfg.overlap_pct,
-            nccCfg.angle_deg
-          )
-        : [];
+    const nccBlocks: PreviewBlock[] = [];
+    if (nccCfg?.enabled && face === "face1") {
+      nccBlocks.push(
+        ...generateNccRubOutBlocks(
+          plan.work_bbox,
+          nccKeepoutPolys,
+          nccCfg.tool_diameter_mm,
+          nccCfg.overlap_pct,
+          nccCfg.angle_deg
+        )
+      );
+    }
+    if (faceWipes.length > 0 && face === "face1") {
+      nccBlocks.push(...generateSelectiveWipeBlocks(faceWipes, nccKeepoutPolys, 25));
+    }
     return { blocks: edited, padOverlays, trackOverlays, nccBlocks };
   };
 
@@ -1078,6 +1174,33 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
     drillPtsF2.push(pt2);
     const dk = `${customD.drill_mm.toFixed(2)}mm`;
     (drillGroups.get(dk) || (drillGroups.set(dk, []), drillGroups.get(dk)!)).push(pt1);
+  }
+
+  // Include drills from user-added custom copper pads (if drill_mm > 0)
+  for (const cp of copperEdits.added_pads || []) {
+    if (cp.drill_mm <= 0) continue;
+    const pt1: [number, number] = [cp.x, cp.y];
+    const pt2: [number, number] = [2 * plan.flip_axis_x - cp.x, cp.y];
+    drillPtsF1.push(pt1);
+    drillPtsF2.push(pt2);
+    const dk = `${cp.drill_mm.toFixed(2)}mm`;
+    (drillGroups.get(dk) || (drillGroups.set(dk, []), drillGroups.get(dk)!)).push(pt1);
+  }
+
+  // Duplicate drills for each free Board Clone (Copy & Paste Board!)
+  if ((copperEdits.board_clones || []).length > 0) {
+    const baseDrills = [...drillPtsF1];
+    for (const bc of copperEdits.board_clones || []) {
+      const bRad = ((bc.rotation_deg || 0) * Math.PI) / 180;
+      const cB = Math.cos(bRad), sB = Math.sin(bRad);
+      for (const [ox, oy] of baseDrills) {
+        const rx = ox - boardCenterX, ry = oy - boardCenterY;
+        const nx = Number((boardCenterX + rx * cB - ry * sB + bc.offset_x_mm).toFixed(4));
+        const ny = Number((boardCenterY + rx * sB + ry * cB + bc.offset_y_mm).toFixed(4));
+        drillPtsF1.push([nx, ny]);
+        drillPtsF2.push([Number((2 * plan.flip_axis_x - nx).toFixed(4)), ny]);
+      }
+    }
   }
 
   const emitDrills = (pts: [number, number][], title: string, desc: string) => {
