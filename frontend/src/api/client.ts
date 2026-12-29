@@ -8,7 +8,7 @@ import {
   getBuiltInPresets,
   type BrowserProject,
 } from "../engine/browserCam";
-import { webSerialGrbl, WebSerialGrblController } from "../engine/webSerialGrbl";
+import { webSerialGrbl, WebSerialGrblController, type GrblStatusSnapshot, type ProbeResult } from "../engine/webSerialGrbl";
 
 let _backendAvailable: boolean | null = null;
 let _detectPromise: Promise<"local_server" | "browser_standalone"> | null = null;
@@ -117,7 +117,8 @@ export async function uploadPcbFile(file: File): Promise<{
   config: JobConfig;
 }> {
   const mode = await detectRuntimeMode();
-  if (mode === "local_server") {
+  const isRawGcode = /\.(nc|gcode|tap|ngc)$/i.test(file.name);
+  if (mode === "local_server" && !isRawGcode) {
     const form = new FormData();
     form.append("file", file);
     const res = await fetch("/api/projects/upload", { method: "POST", body: form });
@@ -208,32 +209,55 @@ export async function fetchProbeGrid(projectId: string): Promise<{ gcode: string
 // --- GRBL 1.1: Automatic Local PySerial OR Browser Web Serial API ---
 
 export async function fetchGrblPorts(): Promise<Array<{ port: string; description: string }>> {
+  const list: Array<{ port: string; description: string }> = [];
   if (isLocalServerMode()) {
     const res = await fetch("/api/grbl/ports");
-    return res.ok ? res.json() : [];
+    if (res.ok) list.push(...(await res.json()));
+  } else if (WebSerialGrblController.isSupported()) {
+    list.push({ port: "WEBSERIAL", description: "Chrome/Edge USB Serial (GRBL 1.1)" });
   }
-  return WebSerialGrblController.isSupported()
-    ? [{ port: "WEBSERIAL", description: "Chrome/Edge USB Serial (Direct from GitHub Pages)" }]
-    : [];
+  list.push({ port: "VIRTUAL_CNC", description: "محاكاة CNC افتراضية (Virtual GRBL 1.1 + Probe Pin)" });
+  return list;
 }
 
-export async function fetchGrblStatus(): Promise<{ status: any; log: string[] }> {
-  if (isLocalServerMode()) {
+export async function fetchGrblStatus(): Promise<{ status: GrblStatusSnapshot; log: string[] }> {
+  if (isLocalServerMode() && !webSerialGrbl.status.virtualMode) {
     const res = await fetch("/api/grbl/status");
-    return res.json();
+    const data = await res.json();
+    const s = data.status || {};
+    return {
+      status: {
+        connected: !!s.connected,
+        virtualMode: false,
+        state: s.state || "Disconnected",
+        mpos: s.mpos || [0, 0, 0],
+        wpos: s.wpos || [0, 0, 0],
+        wco: s.wco || [0, 0, 0],
+        feed: s.feed || 0,
+        spindleRpm: s.spindle_rpm || 0,
+        pins: s.pins || "",
+        probeTriggered: !!s.probe_triggered,
+        overrides: s.overrides || [100, 100, 100],
+        streaming: !!s.streaming,
+        paused: false,
+        progressPct: s.progress_pct || 0,
+        currentLine: 0,
+        totalLines: 0,
+      },
+      log: data.log || [],
+    };
   }
   return {
-    status: {
-      connected: webSerialGrbl.connected,
-      state: webSerialGrbl.state,
-      wpos: [0, 0, 0],
-      streaming: webSerialGrbl.streaming,
-    },
-    log: [],
+    status: { ...webSerialGrbl.status },
+    log: webSerialGrbl.consoleLog.slice(-80),
   };
 }
 
 export async function connectGrbl(port: string, baudrate = 115200): Promise<any> {
+  if (port === "VIRTUAL_CNC") {
+    webSerialGrbl.connectVirtual();
+    return { ...webSerialGrbl.status };
+  }
   if (isLocalServerMode()) {
     const res = await fetch("/api/grbl/connect", {
       method: "POST",
@@ -244,19 +268,19 @@ export async function connectGrbl(port: string, baudrate = 115200): Promise<any>
     return res.json();
   }
   await webSerialGrbl.connect(baudrate);
-  return { connected: true, state: webSerialGrbl.state };
+  return { ...webSerialGrbl.status };
 }
 
 export async function disconnectGrbl(): Promise<void> {
-  if (isLocalServerMode()) {
-    await fetch("/api/grbl/disconnect", { method: "POST" });
+  if (webSerialGrbl.status.virtualMode || !isLocalServerMode()) {
+    await webSerialGrbl.disconnect();
     return;
   }
-  await webSerialGrbl.disconnect();
+  await fetch("/api/grbl/disconnect", { method: "POST" });
 }
 
 export async function jogGrbl(dx: number, dy: number, dz: number, feed = 600): Promise<any> {
-  if (isLocalServerMode()) {
+  if (isLocalServerMode() && !webSerialGrbl.status.virtualMode) {
     const res = await fetch("/api/grbl/jog", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -269,7 +293,7 @@ export async function jogGrbl(dx: number, dy: number, dz: number, feed = 600): P
 }
 
 export async function sendGrblCommand(command: string): Promise<any> {
-  if (isLocalServerMode()) {
+  if (isLocalServerMode() && !webSerialGrbl.status.virtualMode) {
     const res = await fetch("/api/grbl/command", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -281,8 +305,22 @@ export async function sendGrblCommand(command: string): Promise<any> {
   return { ok: true };
 }
 
+export async function probeGrblCommand(command: string): Promise<ProbeResult> {
+  if (isLocalServerMode() && !webSerialGrbl.status.virtualMode) {
+    const res = await fetch("/api/grbl/probe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ command }),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    return data.probe;
+  }
+  return webSerialGrbl.probeAndWait(command);
+}
+
 export async function sendGrblRealtime(action: string): Promise<any> {
-  if (isLocalServerMode()) {
+  if (isLocalServerMode() && !webSerialGrbl.status.virtualMode) {
     const res = await fetch(`/api/grbl/realtime/${action}`, { method: "POST" });
     return res.json();
   }
@@ -292,8 +330,8 @@ export async function sendGrblRealtime(action: string): Promise<any> {
 
 export async function streamFileToGrbl(projectId: string, fileName: string): Promise<any> {
   const bp = _browserProjects.get(projectId);
-  if (bp || !isLocalServerMode()) {
-    const content = bp?.files[fileName];
+  if (webSerialGrbl.status.virtualMode || bp || !isLocalServerMode()) {
+    const content = bp?.files[fileName] ?? (await readGeneratedFile(projectId, fileName));
     if (!content) throw new Error("G-code file not found");
     await webSerialGrbl.streamGcode(content);
     return { status: "done" };

@@ -302,8 +302,24 @@ def grbl_command(req: GrblCommandRequest) -> dict:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@router.post("/grbl/probe")
+def grbl_probe(req: GrblCommandRequest) -> dict:
+    try:
+        prb = _GRBL.probe_command(req.command)
+        return {"probe": prb, "status": _GRBL.poll_status()}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @router.post("/grbl/realtime/{action}")
-def grbl_realtime(action: Literal["hold", "resume", "estop", "jog_cancel", "feed_plus", "feed_minus", "feed_reset"]) -> dict:
+def grbl_realtime(
+    action: Literal[
+        "hold", "resume", "estop", "jog_cancel",
+        "feed_plus", "feed_minus", "feed_reset", "feed_plus1", "feed_minus1",
+        "rapid_100", "rapid_50", "rapid_25",
+        "spindle_plus", "spindle_minus", "spindle_reset", "spindle_toggle",
+    ]
+) -> dict:
     codes = {
         "hold": b"!",
         "resume": b"~",
@@ -311,6 +327,15 @@ def grbl_realtime(action: Literal["hold", "resume", "estop", "jog_cancel", "feed
         "feed_reset": b"\x90",
         "feed_plus": b"\x91",
         "feed_minus": b"\x92",
+        "feed_plus1": b"\x93",
+        "feed_minus1": b"\x94",
+        "rapid_100": b"\x95",
+        "rapid_50": b"\x96",
+        "rapid_25": b"\x97",
+        "spindle_reset": b"\x99",
+        "spindle_plus": b"\x9a",
+        "spindle_minus": b"\x9b",
+        "spindle_toggle": b"\x9e",
     }
     if action == "estop":
         _GRBL.emergency_stop()

@@ -13,26 +13,59 @@ except ImportError:  # pragma: no cover
 
 
 def parse_grbl_status(line: str) -> dict[str, Any]:
-    """Parse a GRBL 1.1 status report like <Idle|MPos:0.0,0.0,0.0|WPos:0.0,0.0,0.0|FS:0,10000>."""
+    """Parse a GRBL 1.1 status report like <Idle|MPos:0,0,0|WCO:0,0,0|FS:0,10000|Pn:P|Ov:100,100,100>."""
     cleaned = line.strip().lstrip("<").rstrip(">")
     parts = cleaned.split("|")
     info: dict[str, Any] = {
         "state": parts[0] if parts else "Unknown",
         "mpos": [0.0, 0.0, 0.0],
         "wpos": [0.0, 0.0, 0.0],
+        "wco": [0.0, 0.0, 0.0],
         "feed": 0.0,
         "spindle_rpm": 0,
+        "pins": "",
+        "probe_triggered": False,
+        "overrides": [100, 100, 100],
     }
+    has_wpos = False
     for part in parts[1:]:
         if part.startswith("MPos:"):
             info["mpos"] = [float(v) for v in part[5:].split(",")[:3]]
         elif part.startswith("WPos:"):
             info["wpos"] = [float(v) for v in part[5:].split(",")[:3]]
+            has_wpos = True
+        elif part.startswith("WCO:"):
+            info["wco"] = [float(v) for v in part[4:].split(",")[:3]]
         elif part.startswith("FS:"):
             vals = part[3:].split(",")
             info["feed"] = float(vals[0]) if vals else 0.0
             info["spindle_rpm"] = int(float(vals[1])) if len(vals) > 1 else 0
+        elif part.startswith("Pn:"):
+            pins = part[3:].strip()
+            info["pins"] = pins
+            info["probe_triggered"] = "P" in pins
+        elif part.startswith("Ov:"):
+            vals = [int(float(v)) for v in part[3:].split(",")[:3]]
+            if len(vals) == 3:
+                info["overrides"] = vals
+    if not has_wpos:
+        info["wpos"] = [round(info["mpos"][i] - info["wco"][i], 4) for i in range(3)]
     return info
+
+
+def parse_grbl_probe(line: str, wco: list[float] | None = None) -> dict[str, Any] | None:
+    """Parse GRBL 1.1 probe response like [PRB:0.000,0.000,-1.234:1]."""
+    m = re.match(r"^\[PRB:([-\d.]+),([-\d.]+),([-\d.]+):([01])\]$", line.strip())
+    if not m:
+        return None
+    mx, my, mz = float(m.group(1)), float(m.group(2)), float(m.group(3))
+    off = wco or [0.0, 0.0, 0.0]
+    return {
+        "success": m.group(4) == "1",
+        "mpos": [mx, my, mz],
+        "wpos": [round(mx - off[0], 4), round(my - off[1], 4), round(mz - off[2], 4)],
+        "raw": line.strip(),
+    }
 
 
 def build_jog_command(dx: float = 0.0, dy: float = 0.0, dz: float = 0.0, feed: float = 600.0) -> str:
@@ -71,8 +104,12 @@ class GrblSerialController:
             "state": "Disconnected",
             "mpos": [0.0, 0.0, 0.0],
             "wpos": [0.0, 0.0, 0.0],
+            "wco": [0.0, 0.0, 0.0],
             "feed": 0.0,
             "spindle_rpm": 0,
+            "pins": "",
+            "probe_triggered": False,
+            "overrides": [100, 100, 100],
             "progress_pct": 0.0,
             "streaming": False,
         }
@@ -155,6 +192,30 @@ class GrblSerialController:
                 self.last_status["connected"] = True
                 self.last_status["port"] = self.connected_port
         return dict(self.last_status)
+
+    def probe_command(self, cmd: str, timeout_s: float = 40.0) -> dict[str, Any]:
+        """Execute a GRBL G38.2 probing command and parse the [PRB:x,y,z:1] trigger response."""
+        with self._lock:
+            if self._ser is None:
+                raise RuntimeError("Not connected to a GRBL controller")
+            clean = cmd.strip()
+            self._ser.write((clean + "\n").encode("ascii", errors="ignore"))
+            self._log(f">>> {clean}")
+            deadline = time.time() + timeout_s
+            prb_result: dict[str, Any] | None = None
+            while time.time() < deadline:
+                raw = self._ser.readline().decode("ascii", errors="ignore").strip()
+                if not raw:
+                    continue
+                self._log(f"<<< {raw}")
+                parsed = parse_grbl_probe(raw, self.last_status.get("wco"))
+                if parsed is not None:
+                    prb_result = parsed
+                if raw == "ok" and prb_result is not None:
+                    return prb_result
+                if raw.startswith("error:") or raw.startswith("ALARM:"):
+                    raise RuntimeError(f"GRBL probe failed: {raw}")
+            raise RuntimeError("GRBL probe timed out without [PRB:...] contact")
 
     def jog(self, dx: float, dy: float, dz: float, feed: float = 600.0) -> list[str]:
         cmd = build_jog_command(dx, dy, dz, feed)

@@ -30,6 +30,7 @@ import type {
 } from "../types/studio";
 import { parseKicadPcbText, type RawBoardData, type RawPad, type RawTrack } from "./sexprKicad";
 import { applyBilinearAutolevel, calcVbitEffectiveWidth } from "./camMath";
+import { parseRawGcodeToBlocks, type ImportedGcodeProgram } from "./gcodeImport";
 
 type Ring = [number, number][];
 type Poly = Ring[];
@@ -38,6 +39,7 @@ export interface BrowserProject {
   id: string;
   rawText: string;
   rawBoard: RawBoardData;
+  importedGcode?: ImportedGcodeProgram;
   config: JobConfig;
   heightmap: HeightMapGrid | null;
   files: Record<string, string>;
@@ -562,6 +564,10 @@ function detectClearanceProblems(pads: PadOverlay[], minClearanceMm: number, lay
 }
 
 export function createBrowserProject(fileName: string, rawText: string): BrowserProject {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith(".nc") || lower.endsWith(".gcode") || lower.endsWith(".tap") || lower.endsWith(".ngc")) {
+    return createBrowserProjectFromGcode(fileName, rawText);
+  }
   const rawBoard = parseKicadPcbText(rawText, fileName);
   return {
     id: `local_${Math.random().toString(36).slice(2, 10)}`,
@@ -576,7 +582,177 @@ export function createBrowserProject(fileName: string, rawText: string): Browser
   };
 }
 
+export function createBrowserProjectFromGcode(fileName: string, rawText: string): BrowserProject {
+  const imported = parseRawGcodeToBlocks(fileName, rawText);
+  const [x0, y0, x1, y1] = imported.bbox;
+  const w = Math.max(1, x1 - x0);
+  const h = Math.max(1, y1 - y0);
+  const cfg = createDefaultConfig();
+  cfg.milling.z_work_mm = imported.cutZ;
+  cfg.milling.feed_xy_mm_min = imported.feedXY;
+  cfg.placement = {
+    rotation_deg: 0,
+    mirror_x: false,
+    mirror_y: false,
+    anchor: "custom",
+    custom_x_mm: Number(x0.toFixed(3)),
+    custom_y_mm: Number(y0.toFixed(3)),
+  };
+  const rawBoard: RawBoardData = {
+    fileName,
+    minX: x0,
+    minY: y0,
+    maxX: x1,
+    maxY: y1,
+    width: w,
+    height: h,
+    footprintCount: imported.blocks.length,
+    perimeterNets: [],
+    pads: [],
+    tracks: [],
+    vias: [],
+    drillHistogram: {},
+  };
+  return {
+    id: `gcode_${Math.random().toString(36).slice(2, 10)}`,
+    rawText,
+    rawBoard,
+    importedGcode: imported,
+    config: cfg,
+    heightmap: null,
+    files: {},
+    face1Blocks: [],
+    face2Blocks: [],
+    lastResponse: null,
+  };
+}
+
+function generateImportedGcodeProject(proj: BrowserProject, cfg: JobConfig): GenerateResponse {
+  proj.config = cfg;
+  const imp = proj.importedGcode!;
+  const pl = cfg.placement || defaultPlacement();
+  const [ix0, iy0, ix1, iy1] = imp.bbox;
+  const origW = Math.max(1, ix1 - ix0);
+  const origH = Math.max(1, iy1 - iy0);
+  const origCx = (ix0 + ix1) / 2;
+  const origCy = (iy0 + iy1) / 2;
+
+  const rotRad = ((pl.rotation_deg || 0) * Math.PI) / 180;
+  const cosR = Math.cos(rotRad), sinR = Math.sin(rotRad);
+  const effW = Math.abs(origW * cosR) + Math.abs(origH * sinR);
+  const effH = Math.abs(origW * sinR) + Math.abs(origH * cosR);
+
+  const plan = computePlan(effW, effH, cfg);
+  const [wx0, wy0, wx1, wy1] = plan.work_bbox;
+  const targetCx = (wx0 + wx1) / 2;
+  const targetCy = (wy0 + wy1) / 2;
+
+  const xfPt = (px: number, py: number): [number, number] => {
+    let lx = px - origCx;
+    let ly = py - origCy;
+    if (pl.mirror_x) lx = -lx;
+    if (pl.mirror_y) ly = -ly;
+    let cx = targetCx + lx * cosR - ly * sinR;
+    let cy = targetCy + lx * sinR + ly * cosR;
+    if (cfg.orient.enabled) {
+      const tf = solveOrient(cfg.orient);
+      const nx = cx * tf.cosA - cy * tf.sinA + tf.tx;
+      const ny = cx * tf.sinA + cy * tf.cosA + tf.ty;
+      cx = nx; cy = ny;
+    }
+    return [Number(cx.toFixed(4)), Number(cy.toFixed(4))];
+  };
+
+  let mappedBlocks: PreviewBlock[] = imp.blocks.map((b) => {
+    const pts = b.points.map(([x, y]) => xfPt(x, y));
+    const xs = pts.map((p) => p[0]);
+    const ys = pts.map((p) => p[1]);
+    return { ...b, points: pts, bbox: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)] };
+  });
+  if (cfg.milling.optimize_tsp) mappedBlocks = optimizeTsp(mappedBlocks);
+  mappedBlocks = applyBlockEdits(mappedBlocks, cfg);
+
+  const drills: Array<[number, number, number]> = imp.drills.map((d) => {
+    const [dx, dy] = xfPt(d.x, d.y);
+    return [dx, dy, d.drill_mm];
+  });
+
+  const outName = imp.fileName.endsWith(".nc") ? imp.fileName : `${imp.fileName}.nc`;
+  const files: Record<string, string> = {};
+  files[outName] = blocksToGcode(
+    mappedBlocks,
+    cfg,
+    cfg.milling.z_work_mm,
+    outName,
+    `Edited/Transformed G-Code [Rot ${pl.rotation_deg || 0}deg]`
+  );
+  if (drills.length > 0) {
+    const drillBody: string[] = [];
+    for (let i = 0; i < drills.length; i++) {
+      const [dx, dy] = drills[i];
+      drillBody.push(`(Block-name: Drill_${String(i + 1).padStart(3, "0")})`);
+      drillBody.push(`G0 X${dx.toFixed(4)} Y${dy.toFixed(4)}`);
+      drillBody.push(`G1 Z${cfg.milling.drill_depth_mm.toFixed(3)} F${cfg.milling.drill_feed_mm_min.toFixed(1)}`);
+      drillBody.push(`G0 Z${cfg.machine.retract_z_mm.toFixed(3)}`);
+    }
+    files["Imported_Drills.nc"] = wrapProgram("Imported_Drills.nc", "Transformed Drills", drillBody, cfg.machine);
+  }
+  if (cfg.autolevel.enabled && proj.heightmap) {
+    for (const k of Object.keys(files)) {
+      files[k] = applyBilinearAutolevel(files[k], proj.heightmap, cfg.autolevel.max_segment_mm);
+    }
+  }
+  proj.files = files;
+  proj.face1Blocks = mappedBlocks;
+  proj.face2Blocks = [];
+
+  const [sxMin, syMin, sxMax, syMax] = getStockRect(cfg.machine);
+  const issues: PreflightIssue[] = [];
+  if (wx0 < sxMin - 0.5 || wx1 > sxMax + 0.5 || wy0 < syMin - 0.5 || wy1 > syMax + 0.5) {
+    issues.push({ severity: "warning", code: "OUT_OF_BOUNDS", message: "G-Code exceeds current stock rectangle — adjust placement or stock size." });
+  }
+
+  const response: GenerateResponse = {
+    project_id: proj.id,
+    board: {
+      file_name: imp.fileName,
+      width_mm: Number(effW.toFixed(3)),
+      height_mm: Number(effH.toFixed(3)),
+      footprint_count: mappedBlocks.length,
+      perimeter_nets: [],
+      drill_histogram: {},
+      pads: [],
+    },
+    plan,
+    preflight: {
+      ok: true,
+      issues,
+      max_drill_offset_mm: 0,
+      min_screw_clearance_mm: plan.min_screw_clearance_mm,
+      perimeter_nets_verified: [],
+      drc_error_count: 0,
+    },
+    upgrade_stats: { pads_upgraded: 0, tracks_upgraded: 0, zones_upgraded: 0 },
+    generated_files: Object.keys(files).sort(),
+    preview: {
+      face1_blocks: mappedBlocks,
+      face2_blocks: [],
+      drill_points_face1: drills.map(([x, y]) => [x, y] as [number, number]),
+      pad_overlays_face1: [],
+      pad_overlays_face2: [],
+      copper_tracks_face1: [],
+      copper_tracks_face2: [],
+      clearance_problems: [],
+    },
+  };
+  proj.lastResponse = response;
+  return response;
+}
+
 export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): GenerateResponse {
+  if (proj.importedGcode) {
+    return generateImportedGcodeProject(proj, cfg);
+  }
   proj.config = cfg;
   const src = proj.rawBoard;
   const pl = cfg.placement || defaultPlacement();

@@ -39,6 +39,9 @@ interface CamCanvasProps {
   mode: CanvasMode;
   selectedBlockIds: number[];
   scrubIndex: number | null;
+  spindlePos?: [number, number, number] | null;
+  liveProbePoint?: [number, number] | null;
+  simToolPos?: [number, number] | null;
   onSelectBlocks: (ids: number[]) => void;
   onToggleBlockSelect: (blockId: number) => void;
   onMoveBoardCustomXY: (newXMin: number, newYMin: number) => void;
@@ -69,6 +72,9 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
   mode,
   selectedBlockIds,
   scrubIndex,
+  spindlePos,
+  liveProbePoint,
+  simToolPos,
   onSelectBlocks,
   onToggleBlockSelect,
   onMoveBoardCustomXY,
@@ -413,6 +419,34 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
       ctx.strokeRect(rx, ry, rw, rh);
     }
 
+    // 7b. Live Probing Point Indicator (during Live Copper Autolevel Scan)
+    if (liveProbePoint) {
+      const [px, py] = cncToScreen(liveProbePoint[0], liveProbePoint[1], vp);
+      ctx.strokeStyle = "#4ade80";
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(px, py, 10, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = "rgba(74, 222, 128, 0.35)";
+      ctx.beginPath(); ctx.arc(px, py, 5, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // 7c. Live CNC Spindle Bit / Simulation Cutter Crosshair
+    const toolXY = simToolPos ?? (spindlePos ? [spindlePos[0], spindlePos[1]] as [number, number] : null);
+    if (toolXY) {
+      const [tx, ty] = cncToScreen(toolXY[0], toolXY[1], vp);
+      const isCuttingZ = simToolPos ? true : (spindlePos ? spindlePos[2] <= 0.01 : false);
+      ctx.strokeStyle = isCuttingZ ? "#f97316" : "#38bdf8";
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(tx - 12, ty); ctx.lineTo(tx + 12, ty);
+      ctx.moveTo(tx, ty - 12); ctx.lineTo(tx, ty + 12);
+      ctx.stroke();
+      ctx.fillStyle = isCuttingZ ? "#f97316" : "#38bdf8";
+      ctx.beginPath(); ctx.arc(tx, ty, 4.5, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.arc(tx, ty, 8, 0, Math.PI * 2); ctx.stroke();
+    }
+
     // 8. Origin (0,0) Marker
     const [ox, oy] = cncToScreen(0, 0, vp);
     ctx.strokeStyle = "#ef4444"; ctx.lineWidth = 2;
@@ -425,6 +459,7 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
     size, vp, config, plan, face1Blocks, face2Blocks, drillPoints, padOverlays, copperTracks,
     clearanceProblems, heightmap, showHeatmap, showCopperView, showRapids, showProblems,
     activeFace, showDrills, showCutout, mode, selectedBlockIds, scrubIndex, rulerPts, cursorCnc, marquee,
+    spindlePos, liveProbePoint, simToolPos,
   ]);
 
   const handleWheel = (e: React.WheelEvent) => {

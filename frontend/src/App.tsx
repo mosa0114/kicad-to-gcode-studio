@@ -3,7 +3,7 @@ import {
   Cpu,
   Sliders,
   Layers,
-  Scissors,
+  Zap,
   Boxes,
   Radio,
   Upload,
@@ -11,6 +11,7 @@ import {
   Crosshair,
   Wrench,
   Play,
+  Pause,
   Save,
   FileCode2,
   Plus,
@@ -42,6 +43,7 @@ import {
   downloadProjectZip,
   exportSubset,
   exportToLocalFolder,
+  fetchGrblStatus,
   fetchPresets,
   generateProject,
   readGeneratedFile,
@@ -51,14 +53,16 @@ import {
   uploadPcbFile,
 } from "./api/client";
 import { defaultPlacement } from "./engine/browserCam";
+import { webSerialGrbl, type GrblStatusSnapshot } from "./engine/webSerialGrbl";
 import { SAMPLE_KICAD_PCB } from "./engine/sampleBoard";
 import { calcMultiPassTrenchWidth, calcVbitEffectiveWidth, estimateGcodeStats, formatDuration } from "./engine/camMath";
 import { CamCanvas, type CanvasMode } from "./components/CamCanvas";
 import { PreflightBanner } from "./components/PreflightBanner";
 import { GrblSenderPanel } from "./components/GrblSenderPanel";
+import { CopperProbePanel } from "./components/CopperProbePanel";
 import { GcodeInspectorModal } from "./components/GcodeInspectorModal";
 
-type SidebarTab = "machine" | "board" | "milling" | "blocks" | "grbl";
+type SidebarTab = "machine" | "board" | "blocks" | "probe" | "grbl";
 
 export default function App() {
   const [presets, setPresets] = useState<MachineProfile[]>([]);
@@ -90,13 +94,37 @@ export default function App() {
   const [inspectFile, setInspectFile] = useState<{ name: string; content: string } | null>(null);
   const [estTimeStr, setEstTimeStr] = useState<string>("");
 
+  // Live GRBL 1.1 status, Copper Probe Pin & Live Milling Simulation
+  const [grblStatus, setGrblStatus] = useState<GrblStatusSnapshot>({ ...webSerialGrbl.status });
+  const [grblLog, setGrblLog] = useState<string[]>([]);
+  const [liveProbePoint, setLiveProbePoint] = useState<[number, number] | null>(null);
+  const [simPlaying, setSimPlaying] = useState(false);
+  const [simToolPos, setSimToolPos] = useState<[number, number] | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const configImportRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     detectRuntimeMode().then(setRuntimeMode);
     fetchPresets().then(setPresets).catch(() => {});
-  }, []);
+    const unsub = webSerialGrbl.subscribe((snap, log) => {
+      setGrblStatus(snap);
+      setGrblLog(log);
+    });
+    const timer = setInterval(async () => {
+      if (runtimeMode === "local_server" && !webSerialGrbl.status.virtualMode) {
+        try {
+          const res = await fetchGrblStatus();
+          setGrblStatus(res.status);
+          setGrblLog(res.log);
+        } catch {}
+      }
+    }, 600);
+    return () => {
+      unsub();
+      clearInterval(timer);
+    };
+  }, [runtimeMode]);
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -347,6 +375,39 @@ export default function App() {
   const drillEdits = config?.staging.drill_edits || { deleted_indices: [], added_drills: [], diameter_overrides: {} };
   const deletedBlockCount = Object.values(config?.staging.block_transforms || {}).filter((t) => t.deleted).length;
 
+  // Live Milling Toolpath Simulation Animation Loop (Candle/bCNC style)
+  useEffect(() => {
+    if (!simPlaying) {
+      setSimToolPos(null);
+      return;
+    }
+    const enabledBlocks = activeBlocks.filter((b) => b.enabled && !b.deleted && b.points.length >= 2);
+    if (enabledBlocks.length === 0) {
+      setSimPlaying(false);
+      return;
+    }
+    const pathPts: Array<{ pt: [number, number]; blkIdx: number }> = [];
+    for (let bi = 0; bi < enabledBlocks.length; bi++) {
+      for (const pt of enabledBlocks[bi].points) {
+        pathPts.push({ pt, blkIdx: bi });
+      }
+    }
+    let idx = 0;
+    const step = Math.max(1, Math.ceil(pathPts.length / 260));
+    const timer = setInterval(() => {
+      if (idx >= pathPts.length) {
+        setSimPlaying(false);
+        setSimToolPos(null);
+        setScrubIndex(null);
+        return;
+      }
+      setSimToolPos(pathPts[idx].pt);
+      setScrubIndex(pathPts[idx].blkIdx);
+      idx += step;
+    }, 35);
+    return () => clearInterval(timer);
+  }, [simPlaying, activeBlocks]);
+
   return (
     <div className="studio-shell">
       <header className="topbar">
@@ -354,8 +415,18 @@ export default function App() {
           <Cpu size={20} />
           <span>KiCad-to-GCode Studio</span>
           <span className="badge badge-info" style={{ fontSize: 10 }}>
-            {runtimeMode === "local_server" ? "Local Pro Engine v3.0" : "v3.0 Pro (bCNC + FlatCAM + WebSerial)"}
+            {runtimeMode === "local_server" ? "v4.0 All-in-One (Local Pro)" : "v4.0 All-in-One (bCNC + Candle + Probe)"}
           </span>
+          {grblStatus.connected && (
+            <span
+              className={`badge ${grblStatus.probeTriggered ? "badge-ok" : "badge-info"}`}
+              style={{ fontSize: 10, cursor: "pointer" }}
+              onClick={() => setTab("probe")}
+              title="حالة مجس كشف النحاس (Probe Pin)"
+            >
+              <Zap size={11} /> {grblStatus.probeTriggered ? "Pin: نحاس ✓" : grblStatus.state}
+            </span>
+          )}
           {config && (
             <div style={{ display: "flex", gap: 4, marginInlineStart: 6 }}>
               <button className="btn btn-sm" disabled={undoStack.length === 0} onClick={handleUndo} title="تراجع Ctrl+Z">
@@ -385,16 +456,16 @@ export default function App() {
               <Sliders size={15} /> الموضع والزاوية
             </button>
             <button className={`tab-btn ${tab === "board" ? "active" : ""}`} onClick={() => setTab("board")}>
-              <Layers size={15} /> اللوحة
-            </button>
-            <button className={`tab-btn ${tab === "milling" ? "active" : ""}`} onClick={() => setTab("milling")}>
-              <Scissors size={15} /> الحفر
+              <Layers size={15} /> اللوحة والحفر
             </button>
             <button className={`tab-btn ${tab === "blocks" ? "active" : ""}`} onClick={() => setTab("blocks")}>
               <Boxes size={15} /> تعديل bCNC
             </button>
+            <button className={`tab-btn ${tab === "probe" ? "active" : ""}`} onClick={() => setTab("probe")}>
+              <Zap size={15} /> كشف النحاس
+            </button>
             <button className={`tab-btn ${tab === "grbl" ? "active" : ""}`} onClick={() => setTab("grbl")}>
-              <Radio size={15} /> GRBL
+              <Radio size={15} /> التحكم bCNC
             </button>
           </div>
 
@@ -727,11 +798,7 @@ export default function App() {
                         </div>
                       )}
                     </div>
-                  </>
-                )}
 
-                {tab === "milling" && (
-                  <>
                     <div className="card">
                       <div className="card-title"><span>حاسبة ريشة V-Bit والعزل متعدد التمريرات</span></div>
                       <div className="field-row">
@@ -900,20 +967,34 @@ export default function App() {
                   </>
                 )}
 
+                {tab === "probe" && (
+                  <CopperProbePanel
+                    projectId={projectId}
+                    config={config}
+                    plan={result?.plan ?? null}
+                    grblStatus={grblStatus}
+                    heightmap={heightmap}
+                    onChangeConfig={(next, autoRegen) => updateConfig(next, autoRegen)}
+                    onSetHeightmap={handleSetHeightmap}
+                    onLiveProbePoint={setLiveProbePoint}
+                    onNotify={notify}
+                  />
+                )}
+
                 {tab === "grbl" && (
                   <GrblSenderPanel
                     projectId={projectId}
                     config={config}
                     plan={result?.plan ?? null}
-                    heightmap={heightmap}
+                    grblStatus={grblStatus}
+                    grblLog={grblLog}
                     generatedFiles={result?.generated_files ?? []}
                     onChangeConfig={(next, autoRegen) => updateConfig(next, autoRegen)}
-                    onSetHeightmap={handleSetHeightmap}
                     onNotify={notify}
                   />
                 )}
 
-                {tab !== "grbl" && (
+                {tab !== "grbl" && tab !== "probe" && (
                   <button className="btn btn-primary" style={{ width: "100%", padding: 10 }} disabled={loading || !projectId} onClick={() => projectId && runGenerate(projectId, config)}>
                     <RefreshCw size={15} />
                     {loading ? "جاري التوليد..." : "تحديث وتوليد G-Code الآن"}
@@ -928,9 +1009,9 @@ export default function App() {
         <main className="canvas-stage">
           <div className="canvas-toolbar">
             <button className="btn btn-primary btn-sm" onClick={() => fileInputRef.current?.click()}>
-              <Upload size={13} /> فتح .kicad_pcb
+              <Upload size={13} /> فتح (.kicad_pcb / .nc)
             </button>
-            <input ref={fileInputRef} type="file" accept=".kicad_pcb" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) handleFile(f); }} />
+            <input ref={fileInputRef} type="file" accept=".kicad_pcb,.nc,.gcode,.tap,.ngc" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) handleFile(f); }} />
 
             <button className={`btn btn-sm ${activeFace === "face1" ? "btn-active" : ""}`} onClick={() => { setActiveFace("face1"); setScrubIndex(null); }}>Face 1</button>
             <button className={`btn btn-sm ${activeFace === "face2" ? "btn-active" : ""}`} onClick={() => { setActiveFace("face2"); setScrubIndex(null); }}>Face 2</button>
@@ -958,8 +1039,15 @@ export default function App() {
 
             {activeBlocks.length > 0 && (
               <div style={{ display: "flex", alignItems: "center", gap: 5, marginInlineStart: "auto", fontSize: 11 }}>
-                <input type="range" min={0} max={activeBlocks.length - 1} value={scrubIndex ?? activeBlocks.length - 1} onChange={(e) => setScrubIndex(Number(e.target.value))} style={{ width: 90 }} />
-                {scrubIndex !== null && <button className="btn btn-sm" onClick={() => setScrubIndex(null)}>الكل</button>}
+                <button
+                  className={`btn btn-sm ${simPlaying ? "btn-warn" : "btn-success"}`}
+                  onClick={() => setSimPlaying((v) => !v)}
+                  title="تشغيل محاكاة الحفر الحية على الكانفاس"
+                >
+                  {simPlaying ? <Pause size={12} /> : <Play size={12} />} {simPlaying ? "إيقاف" : "محاكاة الحفر"}
+                </button>
+                <input type="range" min={0} max={activeBlocks.length - 1} value={scrubIndex ?? activeBlocks.length - 1} onChange={(e) => { setSimPlaying(false); setScrubIndex(Number(e.target.value)); }} style={{ width: 90 }} />
+                {scrubIndex !== null && <button className="btn btn-sm" onClick={() => { setSimPlaying(false); setScrubIndex(null); }}>الكل</button>}
               </div>
             )}
           </div>
@@ -972,9 +1060,9 @@ export default function App() {
               onClick={() => fileInputRef.current?.click()}
             >
               <Upload size={42} color="#38bdf8" />
-              <h3 style={{ margin: 0 }}>اسحب ملف KiCad (`.kicad_pcb`) وأفلته هنا</h3>
+              <h3 style={{ margin: 0 }}>اسحب ملف KiCad (`.kicad_pcb`) أو G-Code (`.nc / .gcode`) وأفلته هنا</h3>
               <p style={{ margin: 0, color: "#94a3b8", fontSize: 13 }}>
-                تحكم كامل بالموضع والزاوية، تحريك بالماوس، مربع تحديد وحذف/تعديل، مسطرة قياس، فاحص تماس، وبلوكات bCNC!
+                البرنامج المتكامل البديل لـ Candle + bCNC + FlatCAM: تحويل، تحريك وتدوير، تعديل وحذف، كشف النحاس بالـ Pin، مسح السطح، وتحكم مباشر!
               </p>
               <button className="btn btn-success" style={{ marginTop: 8 }} onClick={(e) => { e.stopPropagation(); loadDemoBoard(); }}>
                 <Play size={14} /> تجربة فورية بمثال جاهز (Demo Board)
@@ -1001,6 +1089,9 @@ export default function App() {
               mode={canvasMode}
               selectedBlockIds={selectedBlockIds}
               scrubIndex={scrubIndex}
+              spindlePos={grblStatus.connected ? grblStatus.wpos : null}
+              liveProbePoint={liveProbePoint}
+              simToolPos={simToolPos}
               onSelectBlocks={setSelectedBlockIds}
               onToggleBlockSelect={(id) => setSelectedBlockIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))}
               onMoveBoardCustomXY={(nx, ny) => updatePlacement({ anchor: "custom", custom_x_mm: nx, custom_y_mm: ny }, true, false)}
