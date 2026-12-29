@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from "react";
-import { Usb, Gamepad2, ShieldAlert, Play, Pause, Crosshair } from "lucide-react";
-import type { JobConfig } from "../types/studio";
+import React, { useEffect, useRef, useState } from "react";
+import { Usb, Gamepad2, ShieldAlert, Play, Pause, Crosshair, Upload, Plus, Trash2, Sparkles } from "lucide-react";
+import type { CoordinatePlan, HeightMapGrid, JobConfig } from "../types/studio";
 import {
   connectGrbl,
   disconnectGrbl,
@@ -12,20 +12,28 @@ import {
   sendGrblRealtime,
   streamFileToGrbl,
 } from "../api/client";
+import { generateSampleHeightMap, parseBcncProbeText } from "../engine/camMath";
+import { GrblSettingsPanel } from "./GrblSettingsDrawer";
 
 interface GrblSenderPanelProps {
   projectId: string | null;
   config: JobConfig;
+  plan: CoordinatePlan | null;
+  heightmap: HeightMapGrid | null;
   generatedFiles: string[];
-  onChangeConfig: (next: JobConfig) => void;
+  onChangeConfig: (next: JobConfig, autoRegen?: boolean) => void;
+  onSetHeightmap: (grid: HeightMapGrid | null) => void;
   onNotify: (msg: string) => void;
 }
 
 export const GrblSenderPanel: React.FC<GrblSenderPanelProps> = ({
   projectId,
   config,
+  plan,
+  heightmap,
   generatedFiles,
   onChangeConfig,
+  onSetHeightmap,
   onNotify,
 }) => {
   const [ports, setPorts] = useState<Array<{ port: string; description: string }>>([]);
@@ -34,6 +42,10 @@ export const GrblSenderPanel: React.FC<GrblSenderPanelProps> = ({
   const [stepMm, setStepMm] = useState(1.0);
   const [gamepadActive, setGamepadActive] = useState(false);
   const [selectedFile, setSelectedFile] = useState("01_Face1_Bottom_Copper_Isolation.nc");
+  const [addingMacro, setAddingMacro] = useState(false);
+  const [newMacroName, setNewMacroName] = useState("");
+  const [newMacroGcode, setNewMacroGcode] = useState("G90\nG0 Z10\nG0 X0 Y0");
+  const probeFileRef = useRef<HTMLInputElement>(null);
 
   const refreshPorts = async () => {
     const list = await fetchGrblPorts();
@@ -162,54 +174,132 @@ export const GrblSenderPanel: React.FC<GrblSenderPanelProps> = ({
       </div>
 
       <div className="card">
-        <div className="card-title"><span>ماكروز bCNC الجاهزة (Macros)</span></div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          {config.machine.macros.map((m) => (
+        <div className="card-title">
+          <span>ماكروز bCNC القابلة للتعديل (Macros)</span>
+          <button className="btn btn-sm" onClick={() => setAddingMacro((v) => !v)}><Plus size={12} /> جديد</button>
+        </div>
+        {addingMacro && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 5, marginBottom: 8, padding: 6, background: "#0b1325", borderRadius: 6 }}>
+            <input type="text" placeholder="اسم الماكرو (مثلاً: تصفير Z)" value={newMacroName} onChange={(e) => setNewMacroName(e.target.value)} />
+            <textarea
+              dir="ltr"
+              rows={3}
+              value={newMacroGcode}
+              onChange={(e) => setNewMacroGcode(e.target.value)}
+              style={{ background: "#020617", color: "#e2e8f0", border: "1px solid #334155", borderRadius: 6, padding: 5, fontFamily: "monospace", fontSize: 11 }}
+            />
             <button
-              key={m.id}
-              className="btn btn-sm"
-              style={{ justifyContent: "space-between" }}
-              onClick={() => sendGrblCommand(m.gcode).then(() => onNotify(`تم إرسال الماكرو: ${m.name}`))}
+              className="btn btn-success btn-sm"
+              onClick={() => {
+                if (!newMacroName.trim()) return;
+                const nextMacros = [...config.machine.macros, { id: `m_${Date.now()}`, name: newMacroName.trim(), description: "Custom Macro", gcode: newMacroGcode }];
+                onChangeConfig({ ...config, machine: { ...config.machine, macros: nextMacros } });
+                setNewMacroName("");
+                setAddingMacro(false);
+                onNotify("تمت إضافة الماكرو بنجاح!");
+              }}
             >
-              <span>{m.name}</span>
-              <Crosshair size={12} />
+              حفظ الماكرو
             </button>
+          </div>
+        )}
+        <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+          {config.machine.macros.map((m) => (
+            <div key={m.id} style={{ display: "flex", gap: 4 }}>
+              <button
+                className="btn btn-sm"
+                style={{ flex: 1, justifyContent: "space-between" }}
+                onClick={() => sendGrblCommand(m.gcode).then(() => onNotify(`تم إرسال الماكرو: ${m.name}`)).catch((e) => onNotify(e.message))}
+              >
+                <span>{m.name}</span>
+                <Crosshair size={12} />
+              </button>
+              <button
+                className="btn btn-sm"
+                title="حذف"
+                onClick={() =>
+                  onChangeConfig({
+                    ...config,
+                    machine: { ...config.machine, macros: config.machine.macros.filter((x) => x.id !== m.id) },
+                  })
+                }
+              >
+                <Trash2 size={11} />
+              </button>
+            </div>
           ))}
         </div>
       </div>
 
       <div className="card">
-        <div className="card-title"><span>تسوية السطح التلقائية (bCNC Autolevel)</span></div>
+        <div className="card-title">
+          <span>تسوية السطح (bCNC Autolevel + Heatmap)</span>
+          <input
+            type="checkbox"
+            checked={config.autolevel.enabled}
+            onChange={(e) => onChangeConfig({ ...config, autolevel: { ...config.autolevel, enabled: e.target.checked } }, true)}
+            title="تفعيل تعويض Z تلقائياً داخل G-Code"
+          />
+        </div>
         <div className="field-row">
-          <label className="field">
-            نقاط X
-            <input
-              type="number"
-              min={2}
-              max={15}
-              value={config.autolevel.grid_nx}
-              onChange={(e) =>
-                onChangeConfig({ ...config, autolevel: { ...config.autolevel, grid_nx: Number(e.target.value) || 5 } })
-              }
-            />
+          <label className="field">نقاط X
+            <input type="number" min={2} max={15} value={config.autolevel.grid_nx} onChange={(e) => onChangeConfig({ ...config, autolevel: { ...config.autolevel, grid_nx: Number(e.target.value) || 5 } })} />
           </label>
-          <label className="field">
-            نقاط Y
-            <input
-              type="number"
-              min={2}
-              max={15}
-              value={config.autolevel.grid_ny}
-              onChange={(e) =>
-                onChangeConfig({ ...config, autolevel: { ...config.autolevel, grid_ny: Number(e.target.value) || 4 } })
-              }
-            />
+          <label className="field">نقاط Y
+            <input type="number" min={2} max={15} value={config.autolevel.grid_ny} onChange={(e) => onChangeConfig({ ...config, autolevel: { ...config.autolevel, grid_ny: Number(e.target.value) || 4 } })} />
           </label>
         </div>
-        <button className="btn btn-primary btn-sm" style={{ width: "100%" }} disabled={!projectId} onClick={handleDownloadProbeGrid}>
-          توليد ملف مسح السطح Z-Probe (.nc)
-        </button>
+        <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+          <button className="btn btn-primary btn-sm" disabled={!projectId} onClick={handleDownloadProbeGrid}>
+            توليد ملف مسح السطح Z-Probe (.nc)
+          </button>
+          <div style={{ display: "flex", gap: 5 }}>
+            <button className="btn btn-sm" style={{ flex: 1 }} onClick={() => probeFileRef.current?.click()}>
+              <Upload size={12} /> رفع ملف .probe
+            </button>
+            <input
+              ref={probeFileRef}
+              type="file"
+              accept=".probe,.txt"
+              hidden
+              onChange={async (e) => {
+                const f = e.target.files?.[0];
+                if (!f) return;
+                try {
+                  const grid = parseBcncProbeText(await f.text());
+                  onSetHeightmap(grid);
+                  onChangeConfig({ ...config, autolevel: { ...config.autolevel, enabled: true } }, true);
+                  onNotify(`تم تحميل خريطة السطح (${grid.x_coords.length}×${grid.y_coords.length}) وتفعيل تعويض Z!`);
+                } catch (err: any) {
+                  onNotify(err.message);
+                }
+              }}
+            />
+            <button
+              className="btn btn-sm"
+              style={{ flex: 1 }}
+              disabled={!plan}
+              onClick={() => {
+                if (!plan) return;
+                const sample = generateSampleHeightMap(plan.work_bbox, config.autolevel.grid_nx, config.autolevel.grid_ny);
+                onSetHeightmap(sample);
+                onChangeConfig({ ...config, autolevel: { ...config.autolevel, enabled: true } }, true);
+                onNotify("تم توليد خريطة ارتفاع تجريبية وتفعيل Heatmap + تعويض Z!");
+              }}
+            >
+              <Sparkles size={12} /> تجربة Heatmap
+            </button>
+          </div>
+          {heightmap && (
+            <div style={{ fontSize: 11, color: "#4ade80", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span>✓ خريطة نشطة ({heightmap.x_coords.length}×{heightmap.y_coords.length})</span>
+              <button className="btn btn-sm" onClick={() => onSetHeightmap(null)}>مسح</button>
+            </div>
+          )}
+        </div>
       </div>
+
+      <GrblSettingsPanel onNotify={onNotify} />
 
       {projectId && generatedFiles.length > 0 && (
         <div className="card">

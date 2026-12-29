@@ -48,5 +48,10 @@ describe("Standalone Browser CAM Engine (GitHub Pages mode)", () => {
       override_z: -0.08,
     });
     expect(repair.gcode).toContain("Z-0.0800");
+
+    // Verify 2-pass FlatCAM clearing produces concentric passes
+    const cfg2Pass = { ...cfg, milling: { ...cfg.milling, passes: 2, overlap_pct: 20 } };
+    const res2 = generateBrowserProject(proj, cfg2Pass);
+    expect(res2.preview.face1_blocks.length).toBeGreaterThan(res.preview.face1_blocks.length);
   });
 });

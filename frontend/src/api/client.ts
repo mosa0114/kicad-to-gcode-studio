@@ -1,4 +1,4 @@
-import type { GenerateResponse, JobConfig, MachineProfile, ParsedBoard } from "../types/studio";
+import type { GenerateResponse, HeightMapGrid, JobConfig, MachineProfile, ParsedBoard } from "../types/studio";
 import {
   createBrowserProject,
   downloadBrowserZip,
@@ -45,13 +45,70 @@ export function isLocalServerMode(): boolean {
   return _backendAvailable === true;
 }
 
+const CUSTOM_PROFILES_KEY = "k2g_custom_machine_profiles_v2";
+
+export function loadCustomProfiles(): MachineProfile[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_PROFILES_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveCustomProfile(profile: MachineProfile): MachineProfile[] {
+  const existing = loadCustomProfiles().filter((p) => p.name !== profile.name);
+  const next = [...existing, profile];
+  try {
+    localStorage.setItem(CUSTOM_PROFILES_KEY, JSON.stringify(next));
+  } catch {}
+  return next;
+}
+
 export async function fetchPresets(): Promise<MachineProfile[]> {
   const mode = await detectRuntimeMode();
+  const custom = loadCustomProfiles();
   if (mode === "local_server") {
     const res = await fetch("/api/presets");
-    if (res.ok) return res.json();
+    if (res.ok) {
+      const serverPresets: MachineProfile[] = await res.json();
+      return [...serverPresets, ...custom];
+    }
   }
-  return getBuiltInPresets();
+  return [...getBuiltInPresets(), ...custom];
+}
+
+export async function readGeneratedFile(projectId: string, fileName: string): Promise<string> {
+  const bp = _browserProjects.get(projectId);
+  if (bp || !isLocalServerMode()) {
+    return bp?.files[fileName] ?? "";
+  }
+  const res = await fetch(`/api/projects/${projectId}/file/${encodeURIComponent(fileName)}`);
+  if (!res.ok) throw new Error(await res.text());
+  const data = await res.json();
+  return data.content;
+}
+
+export function saveEditedGeneratedFile(projectId: string, fileName: string, content: string): void {
+  const bp = _browserProjects.get(projectId);
+  if (bp) {
+    bp.files[fileName] = content;
+  }
+}
+
+export async function setProjectHeightmap(projectId: string, grid: HeightMapGrid | null): Promise<void> {
+  const bp = _browserProjects.get(projectId);
+  if (bp || !isLocalServerMode()) {
+    if (bp) bp.heightmap = grid;
+    return;
+  }
+  if (grid) {
+    await fetch(`/api/projects/${projectId}/heightmap`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(grid),
+    });
+  }
 }
 
 export async function uploadPcbFile(file: File): Promise<{

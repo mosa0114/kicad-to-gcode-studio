@@ -11,8 +11,13 @@ import {
   Crosshair,
   Wrench,
   Play,
+  Save,
+  FileCode2,
+  Plus,
+  Trash2,
+  FolderOpen,
 } from "lucide-react";
-import type { CustomTab, GenerateResponse, JobConfig, MachineProfile, ParsedBoard } from "./types/studio";
+import type { CustomTab, GenerateResponse, HeightMapGrid, JobConfig, MachineProfile, ParsedBoard } from "./types/studio";
 import {
   detectRuntimeMode,
   downloadProjectZip,
@@ -20,12 +25,18 @@ import {
   exportToLocalFolder,
   fetchPresets,
   generateProject,
+  readGeneratedFile,
+  saveCustomProfile,
+  saveEditedGeneratedFile,
+  setProjectHeightmap,
   uploadPcbFile,
 } from "./api/client";
 import { SAMPLE_KICAD_PCB } from "./engine/sampleBoard";
+import { calcMultiPassTrenchWidth, calcVbitEffectiveWidth, estimateGcodeStats, formatDuration } from "./engine/camMath";
 import { CamCanvas, type CanvasMode } from "./components/CamCanvas";
 import { PreflightBanner } from "./components/PreflightBanner";
 import { GrblSenderPanel } from "./components/GrblSenderPanel";
+import { GcodeInspectorModal } from "./components/GcodeInspectorModal";
 
 type SidebarTab = "machine" | "board" | "milling" | "blocks" | "grbl";
 
@@ -48,7 +59,12 @@ export default function App() {
   const [selectedBlockIds, setSelectedBlockIds] = useState<number[]>([]);
   const [scrubIndex, setScrubIndex] = useState<number | null>(null);
   const [repairDepth, setRepairDepth] = useState<number>(-0.08);
+  const [heightmap, setHeightmap] = useState<HeightMapGrid | null>(null);
+  const [showHeatmap, setShowHeatmap] = useState(true);
+  const [inspectFile, setInspectFile] = useState<{ name: string; content: string } | null>(null);
+  const [estTimeStr, setEstTimeStr] = useState<string>("");
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const configImportRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     detectRuntimeMode().then(setRuntimeMode);
@@ -71,11 +87,45 @@ export default function App() {
       const gen = await generateProject(pid, cfg);
       setResult(gen);
       setBoard(gen.board);
+      try {
+        const f1Txt = await readGeneratedFile(pid, "01_Face1_Bottom_Copper_Isolation.nc");
+        if (f1Txt) setEstTimeStr(formatDuration(estimateGcodeStats(f1Txt).estimated_seconds));
+      } catch {}
     } catch (e: any) {
       notify(`خطأ في التوليد: ${e.message}`);
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleSetHeightmap = async (grid: HeightMapGrid | null) => {
+    setHeightmap(grid);
+    if (projectId) {
+      await setProjectHeightmap(projectId, grid);
+      if (config) await runGenerate(projectId, config);
+    }
+  };
+
+  const handleOpenInspector = async (fname: string) => {
+    if (!projectId) return;
+    try {
+      const content = await readGeneratedFile(projectId, fname);
+      setInspectFile({ name: fname, content });
+    } catch (e: any) {
+      notify(`تعذر فتح الملف: ${e.message}`);
+    }
+  };
+
+  const handleExportProjectJson = () => {
+    if (!config) return;
+    const blob = new Blob([JSON.stringify(config, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${(board?.file_name || "project").replace(/\.kicad_pcb$/i, "")}.k2g.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    notify("تم حفظ ملف إعدادات المشروع (.k2g.json)");
   };
 
   const handleFile = async (file: File) => {
@@ -258,6 +308,46 @@ export default function App() {
                         />
                         توسيط تلقائي بالمنتصف تماماً بين برغيي التثبيت
                       </label>
+                      <div style={{ display: "flex", gap: 5, marginTop: 8 }}>
+                        <button
+                          className="btn btn-sm"
+                          style={{ flex: 1 }}
+                          onClick={() => {
+                            const name = window.prompt("اسم البروفايل المخصص لماكينتك:", config.machine.name);
+                            if (!name) return;
+                            const nextProfile = { ...config.machine, name };
+                            saveCustomProfile(nextProfile);
+                            fetchPresets().then(setPresets);
+                            updateConfig({ ...config, machine: nextProfile });
+                            notify(`تم حفظ البروفايل "${name}" في المتصفح!`);
+                          }}
+                        >
+                          <Save size={12} /> حفظ البروفايل
+                        </button>
+                        <button className="btn btn-sm" onClick={handleExportProjectJson} title="تصدير .k2g.json">
+                          .k2g.json ↓
+                        </button>
+                        <button className="btn btn-sm" onClick={() => configImportRef.current?.click()} title="استيراد .k2g.json">
+                          <FolderOpen size={12} />
+                        </button>
+                        <input
+                          ref={configImportRef}
+                          type="file"
+                          accept=".json,.k2g.json"
+                          hidden
+                          onChange={async (e) => {
+                            const f = e.target.files?.[0];
+                            if (!f) return;
+                            try {
+                              const parsed: JobConfig = JSON.parse(await f.text());
+                              updateConfig(parsed, true);
+                              notify(`تم استيراد إعدادات ${f.name} بنجاح!`);
+                            } catch {
+                              notify("ملف .k2g.json غير صالح");
+                            }
+                          }}
+                        />
+                      </div>
                     </div>
 
                     <div className="card">
@@ -387,6 +477,80 @@ export default function App() {
                           تمت ترقية {result.upgrade_stats.pads_upgraded} باد و {result.upgrade_stats.zones_upgraded} منطقة نحاس بدون تعديل الملف الأصلي.
                         </div>
                       )}
+
+                      <div style={{ marginTop: 10, borderTop: "1px solid #1e293b", paddingTop: 8 }}>
+                        <div className="card-title">
+                          <span>قواعد تكبير البادات (قابلة للتعديل)</span>
+                          <button
+                            className="btn btn-sm"
+                            onClick={() =>
+                              updateConfig({
+                                ...config,
+                                upgrade: {
+                                  ...config.upgrade,
+                                  pad_rules: [
+                                    ...config.upgrade.pad_rules,
+                                    { name: "Custom Rule", match_pattern: "U\\d+", pad_w_mm: 2.0, pad_h_mm: 2.0, drill_mm: 1.0 },
+                                  ],
+                                },
+                              })
+                            }
+                          >
+                            <Plus size={11} /> قاعدة
+                          </button>
+                        </div>
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          {config.upgrade.pad_rules.map((rule, rIdx) => (
+                            <div key={rIdx} style={{ background: "#0b1325", padding: 6, borderRadius: 6, border: "1px solid #1e293b" }}>
+                              <div style={{ display: "flex", gap: 4, marginBottom: 4 }}>
+                                <input
+                                  type="text"
+                                  value={rule.name}
+                                  onChange={(e) => {
+                                    const rules = [...config.upgrade.pad_rules];
+                                    rules[rIdx] = { ...rule, name: e.target.value };
+                                    updateConfig({ ...config, upgrade: { ...config.upgrade, pad_rules: rules } });
+                                  }}
+                                />
+                                <button
+                                  className="btn btn-sm"
+                                  onClick={() =>
+                                    updateConfig({
+                                      ...config,
+                                      upgrade: { ...config.upgrade, pad_rules: config.upgrade.pad_rules.filter((_, i) => i !== rIdx) },
+                                    })
+                                  }
+                                >
+                                  <Trash2 size={11} />
+                                </button>
+                              </div>
+                              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 4 }}>
+                                <label className="field">W (mm)
+                                  <input type="number" step="0.1" value={rule.pad_w_mm} onChange={(e) => {
+                                    const rules = [...config.upgrade.pad_rules];
+                                    rules[rIdx] = { ...rule, pad_w_mm: Number(e.target.value) };
+                                    updateConfig({ ...config, upgrade: { ...config.upgrade, pad_rules: rules } });
+                                  }} />
+                                </label>
+                                <label className="field">H (mm)
+                                  <input type="number" step="0.1" value={rule.pad_h_mm} onChange={(e) => {
+                                    const rules = [...config.upgrade.pad_rules];
+                                    rules[rIdx] = { ...rule, pad_h_mm: Number(e.target.value) };
+                                    updateConfig({ ...config, upgrade: { ...config.upgrade, pad_rules: rules } });
+                                  }} />
+                                </label>
+                                <label className="field">Drill
+                                  <input type="number" step="0.05" value={rule.drill_mm} onChange={(e) => {
+                                    const rules = [...config.upgrade.pad_rules];
+                                    rules[rIdx] = { ...rule, drill_mm: Number(e.target.value) };
+                                    updateConfig({ ...config, upgrade: { ...config.upgrade, pad_rules: rules } });
+                                  }} />
+                                </label>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
                     </div>
                   </>
                 )}
@@ -394,7 +558,30 @@ export default function App() {
                 {tab === "milling" && (
                   <>
                     <div className="card">
-                      <div className="card-title"><span>إعدادات الحفر والعزل (Isolation / Voronoi)</span></div>
+                      <div className="card-title"><span>حاسبة ريشة V-Bit والعزل متعدد التمريرات (FlatCAM)</span></div>
+                      <div className="field-row">
+                        <label className="field">زاوية V-Bit (°)
+                          <input type="number" step="5" value={config.milling.vbit_angle_deg ?? 30} onChange={(e) => updateConfig({ ...config, milling: { ...config.milling, vbit_angle_deg: Number(e.target.value) } })} />
+                        </label>
+                        <label className="field">رأس الريشة Tip (mm)
+                          <input type="number" step="0.05" value={config.milling.vbit_tip_mm ?? 0.1} onChange={(e) => updateConfig({ ...config, milling: { ...config.milling, vbit_tip_mm: Number(e.target.value) } })} />
+                        </label>
+                      </div>
+                      <div className="field-row">
+                        <label className="field">عدد التمريرات (Passes)
+                          <input type="number" min={1} max={5} value={config.milling.passes ?? 1} onChange={(e) => updateConfig({ ...config, milling: { ...config.milling, passes: Math.max(1, Math.min(5, Number(e.target.value))) } })} />
+                        </label>
+                        <label className="field">تداخل التمريرات Overlap %
+                          <input type="number" min={0} max={70} step={5} value={config.milling.overlap_pct ?? 20} onChange={(e) => updateConfig({ ...config, milling: { ...config.milling, overlap_pct: Number(e.target.value) } })} />
+                        </label>
+                      </div>
+                      <div dir="ltr" style={{ fontSize: 11, fontFamily: "monospace", background: "#0b1325", padding: "6px 8px", borderRadius: 6, color: "#7dd3fc", marginBottom: 8 }}>
+                        {(() => {
+                          const wEff = calcVbitEffectiveWidth(config.milling.vbit_tip_mm ?? 0.1, config.milling.vbit_angle_deg ?? 30, config.milling.z_work_mm);
+                          const trench = calcMultiPassTrenchWidth(Math.max(wEff, config.milling.mill_diameter_mm), config.milling.passes ?? 1, config.milling.overlap_pct ?? 20);
+                          return `V-Bit W_eff = ${wEff.toFixed(3)}mm | Total Trench = ${trench.toFixed(3)}mm`;
+                        })()}
+                      </div>
                       <div className="field-row">
                         <label className="field">نمط العزل
                           <select value={config.milling.mode} onChange={(e) => updateConfig({ ...config, milling: { ...config.milling, mode: e.target.value as any } })}>
@@ -521,8 +708,11 @@ export default function App() {
                   <GrblSenderPanel
                     projectId={projectId}
                     config={config}
+                    plan={result?.plan ?? null}
+                    heightmap={heightmap}
                     generatedFiles={result?.generated_files ?? []}
-                    onChangeConfig={(next) => updateConfig(next)}
+                    onChangeConfig={(next, autoRegen) => updateConfig(next, autoRegen)}
+                    onSetHeightmap={handleSetHeightmap}
                     onNotify={notify}
                   />
                 )}
@@ -572,6 +762,11 @@ export default function App() {
             <button className={`btn btn-sm ${showCutout ? "btn-active" : ""}`} onClick={() => setShowCutout((v) => !v)}>
               إطار القص
             </button>
+            {heightmap && (
+              <button className={`btn btn-sm ${showHeatmap ? "btn-active" : ""}`} onClick={() => setShowHeatmap((v) => !v)}>
+                خريطة Z (Heatmap)
+              </button>
+            )}
 
             <span style={{ width: 1, height: 18, background: "#334155", margin: "0 4px" }} />
 
@@ -637,6 +832,8 @@ export default function App() {
               face1Blocks={result?.preview.face1_blocks ?? []}
               face2Blocks={result?.preview.face2_blocks ?? []}
               drillPoints={result?.preview.drill_points_face1 ?? []}
+              heightmap={heightmap}
+              showHeatmap={showHeatmap}
               activeFace={activeFace}
               showDrills={showDrills}
               showCutout={showCutout}
@@ -693,6 +890,7 @@ export default function App() {
                 <div>X Bounds: [{result.plan.work_bbox[0].toFixed(2)}, {result.plan.work_bbox[2].toFixed(2)}]</div>
                 <div>Y Bounds: [{result.plan.work_bbox[1].toFixed(2)}, {result.plan.work_bbox[3].toFixed(2)}]</div>
                 <div>Drills: {result.preview.drill_points_face1.length} holes</div>
+                {estTimeStr && <div style={{ color: "#38bdf8" }}>Est. Face 1 Time: <b>{estTimeStr}</b></div>}
               </div>
             ) : (
               <div style={{ fontSize: 11, color: "#64748b" }}>لم يتم تحميل لوحة بعد.</div>
@@ -711,26 +909,49 @@ export default function App() {
           )}
 
           <div className="card" style={{ flex: 1 }}>
-            <div className="card-title"><span>الملفات الجاهزة ({result?.generated_files.length ?? 0})</span></div>
+            <div className="card-title">
+              <span>الملفات الجاهزة ({result?.generated_files.length ?? 0})</span>
+              <span style={{ fontSize: 10, color: "#94a3b8" }}>انقر للتعديل</span>
+            </div>
             <div dir="ltr" style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, fontFamily: "monospace", textAlign: "left" }}>
               {(result?.generated_files ?? []).map((fname) => (
-                <div
+                <button
                   key={fname}
+                  onClick={() => handleOpenInspector(fname)}
                   style={{
-                    padding: "4px 6px",
+                    padding: "5px 6px",
                     background: "#0b1325",
+                    color: "#e2e8f0",
                     borderRadius: 5,
                     border: "1px solid #1e293b",
                     wordBreak: "break-all",
+                    textAlign: "left",
+                    cursor: "pointer",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 5,
                   }}
                 >
-                  {fname}
-                </div>
+                  <FileCode2 size={12} color="#38bdf8" style={{ flexShrink: 0 }} />
+                  <span>{fname}</span>
+                </button>
               ))}
             </div>
           </div>
         </aside>
       </div>
+
+      {inspectFile && (
+        <GcodeInspectorModal
+          fileName={inspectFile.name}
+          initialContent={inspectFile.content}
+          onClose={() => setInspectFile(null)}
+          onSaveEdited={(fname, updated) => {
+            if (projectId) saveEditedGeneratedFile(projectId, fname, updated);
+            notify(`تم حفظ التعديلات على ${fname} داخل حزمة ZIP!`);
+          }}
+        />
+      )}
     </div>
   );
 }

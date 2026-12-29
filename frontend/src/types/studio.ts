@@ -51,8 +51,12 @@ export interface PanelConfig {
 
 export interface MillingConfig {
   mode: "isolation" | "voronoi";
+  vbit_tip_mm: number;
+  vbit_angle_deg: number;
   mill_diameter_mm: number;
   isolation_width_mm: number;
+  passes: number;
+  overlap_pct: number;
   z_work_mm: number;
   generate_deepcut: boolean;
   deepcut_z_mm: number;
@@ -61,6 +65,20 @@ export interface MillingConfig {
   drill_depth_mm: number;
   drill_feed_mm_min: number;
   optimize_tsp: boolean;
+}
+
+export interface HeightMapGrid {
+  x_coords: number[];
+  y_coords: number[];
+  z_matrix: number[][];
+}
+
+export interface GcodeStats {
+  lines: number;
+  rapid_mm: number;
+  cut_mm: number;
+  plunges: number;
+  estimated_seconds: number;
 }
 
 export interface CustomTab {

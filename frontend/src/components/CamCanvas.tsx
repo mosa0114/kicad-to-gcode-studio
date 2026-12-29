@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import type { CoordinatePlan, CustomTab, JobConfig, PreviewBlock } from "../types/studio";
+import type { CoordinatePlan, CustomTab, HeightMapGrid, JobConfig, PreviewBlock } from "../types/studio";
 import { cncToScreen, fitStockToCanvas, getStockBounds, screenToCnc, type ViewportTransform } from "../utils/canvasMath";
 
 export type CanvasMode = "select_block" | "pick_test_hole" | "add_tab";
@@ -10,6 +10,8 @@ interface CamCanvasProps {
   face1Blocks: PreviewBlock[];
   face2Blocks: PreviewBlock[];
   drillPoints: [number, number][];
+  heightmap: HeightMapGrid | null;
+  showHeatmap: boolean;
   activeFace: "face1" | "face2";
   showDrills: boolean;
   showCutout: boolean;
@@ -27,6 +29,8 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
   face1Blocks,
   face2Blocks,
   drillPoints,
+  heightmap,
+  showHeatmap,
   activeFace,
   showDrills,
   showCutout,
@@ -106,6 +110,44 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
       ctx.lineTo(bx1, gy);
     }
     ctx.stroke();
+
+    // 1.5 bCNC Z-Height Autolevel Heatmap Overlay
+    if (showHeatmap && heightmap && heightmap.x_coords.length >= 2 && heightmap.y_coords.length >= 2) {
+      const flatZ = heightmap.z_matrix.flat();
+      const minZ = Math.min(...flatZ);
+      const maxZ = Math.max(...flatZ);
+      const spanZ = Math.max(0.001, maxZ - minZ);
+      for (let iy = 0; iy < heightmap.y_coords.length - 1; iy++) {
+        for (let ix = 0; ix < heightmap.x_coords.length - 1; ix++) {
+          const zAvg =
+            ((heightmap.z_matrix[iy]?.[ix] ?? 0) +
+              (heightmap.z_matrix[iy]?.[ix + 1] ?? 0) +
+              (heightmap.z_matrix[iy + 1]?.[ix] ?? 0) +
+              (heightmap.z_matrix[iy + 1]?.[ix + 1] ?? 0)) / 4;
+          const t = Math.max(0, Math.min(1, (zAvg - minZ) / spanZ));
+          // Blue (low) -> Green (mid) -> Red (high)
+          const r = Math.round(t > 0.5 ? 255 : t * 2 * 255);
+          const g = Math.round(t < 0.5 ? t * 2 * 220 : (1 - t) * 2 * 220);
+          const b = Math.round(t < 0.5 ? (1 - t * 2) * 255 : 40);
+          const [x0s, y1s] = cncToScreen(heightmap.x_coords[ix], heightmap.y_coords[iy], vp);
+          const [x1s, y0s] = cncToScreen(heightmap.x_coords[ix + 1], heightmap.y_coords[iy + 1], vp);
+          ctx.fillStyle = `rgba(${r},${g},${b},0.28)`;
+          ctx.fillRect(x0s, y0s, x1s - x0s, y1s - y0s);
+        }
+      }
+      ctx.font = "9px monospace";
+      for (let iy = 0; iy < heightmap.y_coords.length; iy++) {
+        for (let ix = 0; ix < heightmap.x_coords.length; ix++) {
+          const [px, py] = cncToScreen(heightmap.x_coords[ix], heightmap.y_coords[iy], vp);
+          const zv = heightmap.z_matrix[iy]?.[ix] ?? 0;
+          ctx.fillStyle = "#fde047";
+          ctx.beginPath();
+          ctx.arc(px, py, 2.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillText(zv >= 0 ? `+${zv.toFixed(3)}` : zv.toFixed(3), px + 4, py - 3);
+        }
+      }
+    }
 
     // 2. Flip Axis & Centerline
     if (plan) {
@@ -250,7 +292,7 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
     ctx.fillStyle = "#f8fafc";
     ctx.font = "bold 10px monospace";
     ctx.fillText("(0,0)", ox + 4, oy + 12);
-  }, [size, vp, config, plan, face1Blocks, face2Blocks, drillPoints, activeFace, showDrills, showCutout, selectedBlockIds, scrubIndex]);
+  }, [size, vp, config, plan, face1Blocks, face2Blocks, drillPoints, heightmap, showHeatmap, activeFace, showDrills, showCutout, selectedBlockIds, scrubIndex]);
 
   const handleWheel = (e: React.WheelEvent) => {
     e.preventDefault();

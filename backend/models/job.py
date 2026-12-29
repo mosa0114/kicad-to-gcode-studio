@@ -34,8 +34,12 @@ class PanelConfig(BaseModel):
 
 class MillingConfig(BaseModel):
     mode: Literal["isolation", "voronoi"] = "isolation"
+    vbit_tip_mm: float = 0.10
+    vbit_angle_deg: float = 30.0
     mill_diameter_mm: float = 0.20
     isolation_width_mm: float = 0.20
+    passes: int = Field(default=1, ge=1, le=5)
+    overlap_pct: float = Field(default=20.0, ge=0.0, le=80.0)
     z_work_mm: float = -0.05
     generate_deepcut: bool = True
     deepcut_z_mm: float = -0.08

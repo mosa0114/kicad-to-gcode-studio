@@ -8,6 +8,7 @@ import JSZip from "jszip";
 import type {
   CoordinatePlan,
   GenerateResponse,
+  HeightMapGrid,
   JobConfig,
   MachineProfile,
   OrientConfig,
@@ -17,6 +18,7 @@ import type {
   PreviewBlock,
 } from "../types/studio";
 import { parseKicadPcbText, type RawBoardData, type RawPad, type RawTrack } from "./sexprKicad";
+import { applyBilinearAutolevel, calcVbitEffectiveWidth } from "./camMath";
 
 type Ring = [number, number][];
 type Poly = Ring[];
@@ -26,6 +28,7 @@ export interface BrowserProject {
   rawText: string;
   rawBoard: RawBoardData;
   config: JobConfig;
+  heightmap: HeightMapGrid | null;
   files: Record<string, string>;
   face1Blocks: PreviewBlock[];
   face2Blocks: PreviewBlock[];
@@ -71,8 +74,12 @@ export function createDefaultConfig(): JobConfig {
     panel: { rows: 1, cols: 1, gap_mm: 5.0 },
     milling: {
       mode: "isolation",
+      vbit_tip_mm: 0.1,
+      vbit_angle_deg: 30,
       mill_diameter_mm: 0.2,
       isolation_width_mm: 0.2,
+      passes: 1,
+      overlap_pct: 20,
       z_work_mm: -0.05,
       generate_deepcut: true,
       deepcut_z_mm: -0.08,
@@ -445,6 +452,7 @@ export function createBrowserProject(fileName: string, rawText: string): Browser
     rawText,
     rawBoard,
     config: createDefaultConfig(),
+    heightmap: null,
     files: {},
     face1Blocks: [],
     face2Blocks: [],
@@ -527,65 +535,75 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
     return [Number(cx.toFixed(4)), Number(cy.toFixed(4))];
   };
 
-  // 4. Boolean Union Isolation Routing per copper layer (Face 1 = B.Cu, Face 2 = F.Cu)
+  // 4. Boolean Union Multi-Pass Isolation Routing per copper layer (Face 1 = B.Cu, Face 2 = F.Cu)
   const buildLayerBlocks = (layerName: "B.Cu" | "F.Cu", face: "face1" | "face2"): PreviewBlock[] => {
-    const toolR = cfg.milling.mill_diameter_mm / 2;
-    const netPolys = new Map<string, Poly[]>();
-    const addPoly = (net: string, poly: Poly) => {
-      const key = net || `__unconnected_${Math.random()}`;
-      const list = netPolys.get(key) || [];
-      list.push(poly);
-      netPolys.set(key, list);
-    };
-
-    for (const p of panelPads) {
-      const onLayer = p.padType === "thru_hole" || p.layers.some((l) => l === layerName || l === "*.Cu");
-      if (!onLayer) continue;
-      const [cx, cy] = mapPoint(p.absX, p.absY, face);
-      const effAngle = face === "face1" ? -p.angleDeg : p.angleDeg;
-      if (p.shape === "rect" || p.shape === "roundrect") {
-        addPoly(p.netName, makeRectPoly(cx, cy, p.sizeX + toolR * 2, p.sizeY + toolR * 2, effAngle));
-      } else if (p.shape === "oval") {
-        addPoly(p.netName, makeOvalPoly(cx, cy, p.sizeX + toolR * 2, p.sizeY + toolR * 2, effAngle));
-      } else {
-        addPoly(p.netName, makeCirclePoly(cx, cy, Math.max(p.sizeX, p.sizeY) / 2 + toolR));
-      }
-    }
-
-    for (const v of panelVias) {
-      const [cx, cy] = mapPoint(v.x, v.y, face);
-      addPoly(v.netName, makeCirclePoly(cx, cy, v.size / 2 + toolR));
-    }
-
-    for (const t of panelTracks) {
-      if (t.layer !== layerName) continue;
-      const [x1, y1] = mapPoint(t.x1, t.y1, face);
-      const [x2, y2] = mapPoint(t.x2, t.y2, face);
-      addPoly(t.netName, makeCapsulePoly(x1, y1, x2, y2, t.width / 2 + toolR));
-    }
-
+    const effDia = Math.max(
+      cfg.milling.mill_diameter_mm,
+      calcVbitEffectiveWidth(cfg.milling.vbit_tip_mm ?? 0.1, cfg.milling.vbit_angle_deg ?? 30, cfg.milling.z_work_mm)
+    );
+    const passes = Math.max(1, Math.min(5, Math.round(cfg.milling.passes ?? 1)));
+    const overlapFrac = Math.min(0.8, Math.max(0, (cfg.milling.overlap_pct ?? 20) / 100));
+    const stepover = effDia * (1 - overlapFrac);
     const blocks: PreviewBlock[] = [];
-    for (const [, polys] of netPolys.entries()) {
-      if (polys.length === 0) continue;
-      let merged: ReturnType<typeof polygonClipping.union>;
-      try {
-        merged = polys.length === 1 ? [polys[0]] : polygonClipping.union(polys[0], ...polys.slice(1));
-      } catch {
-        merged = polys;
+
+    for (let passIdx = 0; passIdx < passes; passIdx++) {
+      const toolR = effDia / 2 + passIdx * stepover;
+      const netPolys = new Map<string, Poly[]>();
+      const addPoly = (net: string, poly: Poly) => {
+        const key = net || `__unconnected_${Math.random()}`;
+        const list = netPolys.get(key) || [];
+        list.push(poly);
+        netPolys.set(key, list);
+      };
+
+      for (const p of panelPads) {
+        const onLayer = p.padType === "thru_hole" || p.layers.some((l) => l === layerName || l === "*.Cu");
+        if (!onLayer) continue;
+        const [cx, cy] = mapPoint(p.absX, p.absY, face);
+        const effAngle = face === "face1" ? -p.angleDeg : p.angleDeg;
+        if (p.shape === "rect" || p.shape === "roundrect") {
+          addPoly(p.netName, makeRectPoly(cx, cy, p.sizeX + toolR * 2, p.sizeY + toolR * 2, effAngle));
+        } else if (p.shape === "oval") {
+          addPoly(p.netName, makeOvalPoly(cx, cy, p.sizeX + toolR * 2, p.sizeY + toolR * 2, effAngle));
+        } else {
+          addPoly(p.netName, makeCirclePoly(cx, cy, Math.max(p.sizeX, p.sizeY) / 2 + toolR));
+        }
       }
-      for (const poly of merged) {
-        for (const ring of poly) {
-          if (ring.length < 3) continue;
-          const pts: [number, number][] = ring.map(([x, y]) => [Number(x.toFixed(4)), Number(y.toFixed(4))]);
-          const xs = pts.map((pt) => pt[0]);
-          const ys = pts.map((pt) => pt[1]);
-          blocks.push({
-            id: blocks.length,
-            name: `Contour_${String(blocks.length).padStart(3, "0")}`,
-            enabled: true,
-            bbox: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)],
-            points: pts,
-          });
+
+      for (const v of panelVias) {
+        const [cx, cy] = mapPoint(v.x, v.y, face);
+        addPoly(v.netName, makeCirclePoly(cx, cy, v.size / 2 + toolR));
+      }
+
+      for (const t of panelTracks) {
+        if (t.layer !== layerName) continue;
+        const [x1, y1] = mapPoint(t.x1, t.y1, face);
+        const [x2, y2] = mapPoint(t.x2, t.y2, face);
+        addPoly(t.netName, makeCapsulePoly(x1, y1, x2, y2, t.width / 2 + toolR));
+      }
+
+      for (const [, polys] of netPolys.entries()) {
+        if (polys.length === 0) continue;
+        let merged: ReturnType<typeof polygonClipping.union>;
+        try {
+          merged = polys.length === 1 ? [polys[0]] : polygonClipping.union(polys[0], ...polys.slice(1));
+        } catch {
+          merged = polys;
+        }
+        for (const poly of merged) {
+          for (const ring of poly) {
+            if (ring.length < 3) continue;
+            const pts: [number, number][] = ring.map(([x, y]) => [Number(x.toFixed(4)), Number(y.toFixed(4))]);
+            const xs = pts.map((pt) => pt[0]);
+            const ys = pts.map((pt) => pt[1]);
+            blocks.push({
+              id: blocks.length,
+              name: passes > 1 ? `P${passIdx + 1}_Contour_${String(blocks.length).padStart(3, "0")}` : `Contour_${String(blocks.length).padStart(3, "0")}`,
+              enabled: true,
+              bbox: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)],
+              points: pts,
+            });
+          }
         }
       }
     }
@@ -602,14 +620,25 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
   files[`00_Fixing_2_Screws_Centerline_${cfg.machine.screw_diameter_mm}mm.nc`] = generateScrewsGcode(plan, cfg.machine);
   files["00_Fixing_2_Screws_Centerline_15mm_From_Edge.nc"] = generateScrewsGcode(plan, cfg.machine, cfg.machine.screw_alt_margin_mm);
 
-  files["01_Face1_Bottom_Copper_Isolation.nc"] = blocksToGcode(face1Blocks, cfg, cfg.milling.z_work_mm, "01_Face1_Bottom_Copper_Isolation.nc", "Bottom Copper Isolation (Browser Boolean Engine)");
+  const maybeWarp = (gcode: string) =>
+    cfg.autolevel.enabled && proj.heightmap ? applyBilinearAutolevel(gcode, proj.heightmap, cfg.autolevel.max_segment_mm) : gcode;
+
+  files["01_Face1_Bottom_Copper_Isolation.nc"] = maybeWarp(
+    blocksToGcode(face1Blocks, cfg, cfg.milling.z_work_mm, "01_Face1_Bottom_Copper_Isolation.nc", `Bottom Copper Isolation [${cfg.milling.passes ?? 1} pass]`)
+  );
   if (cfg.milling.generate_deepcut) {
-    files[`01_Face1_Bottom_Copper_DeepCut_${cfg.milling.deepcut_z_mm.toFixed(2)}mm.nc`] = blocksToGcode(face1Blocks, cfg, cfg.milling.deepcut_z_mm, "01_Face1_DeepCut.nc", `Bottom Copper DeepCut Z=${cfg.milling.deepcut_z_mm}mm`);
+    files[`01_Face1_Bottom_Copper_DeepCut_${cfg.milling.deepcut_z_mm.toFixed(2)}mm.nc`] = maybeWarp(
+      blocksToGcode(face1Blocks, cfg, cfg.milling.deepcut_z_mm, "01_Face1_DeepCut.nc", `Bottom Copper DeepCut Z=${cfg.milling.deepcut_z_mm}mm`)
+    );
   }
 
-  files["02_Face2_Top_Copper_Isolation.nc"] = blocksToGcode(face2Blocks, cfg, cfg.milling.z_work_mm, "02_Face2_Top_Copper_Isolation.nc", "Top Copper Isolation");
+  files["02_Face2_Top_Copper_Isolation.nc"] = maybeWarp(
+    blocksToGcode(face2Blocks, cfg, cfg.milling.z_work_mm, "02_Face2_Top_Copper_Isolation.nc", "Top Copper Isolation")
+  );
   if (cfg.milling.generate_deepcut) {
-    files[`02_Face2_Top_Copper_DeepCut_${cfg.milling.deepcut_z_mm.toFixed(2)}mm.nc`] = blocksToGcode(face2Blocks, cfg, cfg.milling.deepcut_z_mm, "02_Face2_DeepCut.nc", `Top Copper DeepCut Z=${cfg.milling.deepcut_z_mm}mm`);
+    files[`02_Face2_Top_Copper_DeepCut_${cfg.milling.deepcut_z_mm.toFixed(2)}mm.nc`] = maybeWarp(
+      blocksToGcode(face2Blocks, cfg, cfg.milling.deepcut_z_mm, "02_Face2_DeepCut.nc", `Top Copper DeepCut Z=${cfg.milling.deepcut_z_mm}mm`)
+    );
   }
 
   // Drills

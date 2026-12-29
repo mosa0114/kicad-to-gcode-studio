@@ -41,6 +41,10 @@ def run_pcb2gcode(
     out_dir.mkdir(parents=True, exist_ok=True)
     mirror_axis = ZERO_START_BORDER_MM + (board_w / 2.0)
 
+    eff_iso_width = max(
+        milling.isolation_width_mm,
+        milling.mill_diameter_mm * (1.0 + (milling.passes - 1) * (1.0 - milling.overlap_pct / 100.0)),
+    )
     base_cmd = [
         str(exe),
         "--front", str(gerbers["F.Cu"]),
@@ -52,7 +56,8 @@ def run_pcb2gcode(
         "--nog64", "--nog81", "--nog91-1",
         "--mirror-axis", f"{mirror_axis:.4f}mm",
         "--mill-diameters", f"{milling.mill_diameter_mm:.3f}mm",
-        "--isolation-width", f"{milling.isolation_width_mm:.3f}mm",
+        "--isolation-width", f"{eff_iso_width:.3f}mm",
+        "--milling-overlap", f"{milling.overlap_pct:.1f}%",
         "--zwork", f"{milling.z_work_mm:.3f}mm",
         "--zsafe", f"{machine.retract_z_mm:.3f}mm",
         "--zchange", f"{machine.safe_z_mm:.3f}mm",
