@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>K2G Studio — bCNC Mobile Pendant</title>
+<style>
+  body { margin:0; font-family:system-ui,sans-serif; background:#0f172a; color:#f8fafc; padding:14px; max-width:480px; margin-inline:auto; }
+  h2 { margin:0 0 10px; font-size:18px; color:#38bdf8; display:flex; justify-content:space-between; align-items:center; }
+  .card { background:#1e293b; border-radius:12px; padding:12px; margin-bottom:12px; border:1px solid #334155; }
+  .pos { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; text-align:center; font-family:monospace; font-size:16px; direction:ltr; }
+  .pos div { background:#0f172a; padding:8px; border-radius:8px; }
+  .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-top:8px; }
+  button { padding:14px 8px; border:none; border-radius:10px; font-size:15px; font-weight:700; cursor:pointer; background:#334155; color:#fff; }
+  button:active { transform:scale(0.96); }
+  .accent { background:#0284c7; }
+  .warn { background:#d97706; }
+  .danger { background:#dc2626; }
+  .ok { background:#16a34a; }
+  .steps { display:flex; gap:6px; margin-bottom:10px; direction:ltr; }
+  .steps button { flex:1; padding:8px; font-size:13px; }
+  .steps button.active { background:#38bdf8; color:#0f172a; }
+  .hint { font-size:12px; color:#94a3b8; margin-top:6px; }
+</style>
+</head>
+<body>
+  <h2><span>K2G Mobile Pendant</span><span id="state" style="font-size:12px;color:#4ade80">Ready</span></h2>
+  <div id="usbCard" class="card" style="display:none">
+    <button id="usbBtn" class="accent" style="width:100%" onclick="connectUsb()">اتصال مباشر USB (Web Serial — Chrome/Edge)</button>
+    <div class="hint">على GitHub Pages يتصل مباشرة بالـ CNC عبر USB، أو عبر Wi-Fi عند تشغيل launch.ps1 محلياً.</div>
+  </div>
+  <div class="card pos">
+    <div>X<br><b id="px">0.00</b></div>
+    <div>Y<br><b id="py">0.00</b></div>
+    <div>Z<br><b id="pz">0.00</b></div>
+  </div>
+  <div class="card">
+    <div class="steps" id="steps">
+      <button onclick="setStep(0.1,this)">0.1mm</button>
+      <button onclick="setStep(1,this)" class="active">1mm</button>
+      <button onclick="setStep(5,this)">5mm</button>
+      <button onclick="setStep(10,this)">10mm</button>
+    </div>
+    <div class="grid">
+      <button onclick="jog(0,0,step)" class="accent">Z+</button>
+      <button onclick="jog(0,step,0)" class="accent">Y+</button>
+      <button onclick="jog(0,0,-step)" class="warn">Z-</button>
+      <button onclick="jog(-step,0,0)" class="accent">X-</button>
+      <button onclick="cmd('G92 X0 Y0')" class="ok">Zero XY</button>
+      <button onclick="jog(step,0,0)" class="accent">X+</button>
+      <button onclick="cmd('G92 Z0')">Zero Z</button>
+      <button onclick="jog(0,-step,0)" class="accent">Y-</button>
+      <button onclick="cmd('G91\nG38.2 Z-15 F25\nG92 Z0\nG0 Z5\nG90')">Z-Probe</button>
+    </div>
+  </div>
+  <div class="card grid">
+    <button onclick="rt('resume')" class="ok">Resume</button>
+    <button onclick="rt('hold')" class="warn">Pause</button>
+    <button onclick="rt('estop')" class="danger">E-STOP</button>
+  </div>
+<script>
+let step = 1;
+const isGithub = location.hostname.endsWith('github.io');
+let writer = null;
+const enc = new TextEncoder();
+if (isGithub) {
+  document.getElementById('usbCard').style.display = 'block';
+  document.getElementById('state').textContent = 'WebSerial USB';
+}
+function setStep(s, el){ step = s; document.querySelectorAll('#steps button').forEach(b=>b.classList.remove('active')); el.classList.add('active'); }
+async function connectUsb(){
+  if (!('serial' in navigator)) { alert('استخدم Chrome أو Edge لاتصال Web Serial USB'); return; }
+  const port = await navigator.serial.requestPort();
+  await port.open({ baudRate: 115200 });
+  writer = port.writable.getWriter();
+  document.getElementById('state').textContent = 'Connected USB';
+  document.getElementById('usbBtn').textContent = 'متصل بالـ CNC عبر USB ✓';
+}
+async function sendRaw(line){
+  if (isGithub) {
+    if (!writer) { alert('اضغط زر الاتصال USB أولاً'); return; }
+    for (const l of line.split('\n')) { if (l.trim()) await writer.write(enc.encode(l.trim() + '\n')); }
+  } else {
+    await fetch('/api/grbl/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({command:line})});
+  }
+}
+async function jog(dx,dy,dz){
+  if (isGithub) {
+    const p = [];
+    if (dx) p.push('X'+dx.toFixed(3));
+    if (dy) p.push('Y'+dy.toFixed(3));
+    if (dz) p.push('Z'+dz.toFixed(3));
+    await sendRaw('$J=G91 G21 ' + p.join(' ') + ' F600');
+  } else {
+    await fetch('/api/grbl/jog',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dx,dy,dz,feed:600})});
+  }
+}
+async function cmd(c){ await sendRaw(c); }
+async function rt(a){
+  if (isGithub) {
+    if (!writer) return;
+    const bytes = { hold:0x21, resume:0x7e, estop:0x18 };
+    if (bytes[a]) await writer.write(new Uint8Array([bytes[a]]));
+  } else {
+    await fetch('/api/grbl/realtime/'+a,{method:'POST'});
+  }
+}
+if (!isGithub) {
+  setInterval(async()=>{
+    try {
+      const r = await (await fetch('/api/grbl/status')).json();
+      document.getElementById('state').textContent = r.status.state || 'Offline';
+      const w = r.status.wpos || [0,0,0];
+      document.getElementById('px').textContent = w[0].toFixed(2);
+      document.getElementById('py').textContent = w[1].toFixed(2);
+      document.getElementById('pz').textContent = w[2].toFixed(2);
+    } catch {}
+  }, 900);
+}
+</script>
+</body>
+</html>

@@ -218,16 +218,28 @@ function makeCirclePoly(cx: number, cy: number, r: number, segs = 14): Poly {
   return [ring];
 }
 
-function makeRectPoly(cx: number, cy: number, w: number, h: number): Poly {
+function makeRectPoly(cx: number, cy: number, w: number, h: number, angleDeg = 0): Poly {
   const hw = w / 2, hh = h / 2;
-  const r: Ring = [
-    [Number((cx - hw).toFixed(4)), Number((cy - hh).toFixed(4))],
-    [Number((cx + hw).toFixed(4)), Number((cy - hh).toFixed(4))],
-    [Number((cx + hw).toFixed(4)), Number((cy + hh).toFixed(4))],
-    [Number((cx - hw).toFixed(4)), Number((cy + hh).toFixed(4))],
-  ];
+  const rad = (angleDeg * Math.PI) / 180;
+  const cosA = Math.cos(rad), sinA = Math.sin(rad);
+  const corners: [number, number][] = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]];
+  const r: Ring = corners.map(([lx, ly]) => [
+    Number((cx + lx * cosA - ly * sinA).toFixed(4)),
+    Number((cy + lx * sinA + ly * cosA).toFixed(4)),
+  ]);
   r.push(r[0]);
   return [r];
+}
+
+function makeOvalPoly(cx: number, cy: number, w: number, h: number, angleDeg = 0): Poly {
+  if (Math.abs(w - h) < 0.05) return makeCirclePoly(cx, cy, Math.max(w, h) / 2);
+  const major = Math.max(w, h);
+  const minor = Math.min(w, h);
+  const halfSpan = (major - minor) / 2;
+  const baseRad = ((angleDeg + (h > w ? 90 : 0)) * Math.PI) / 180;
+  const dx = Math.cos(baseRad) * halfSpan;
+  const dy = Math.sin(baseRad) * halfSpan;
+  return makeCapsulePoly(cx - dx, cy - dy, cx + dx, cy + dy, minor / 2, 7);
 }
 
 function makeCapsulePoly(x1: number, y1: number, x2: number, y2: number, r: number, capSegs = 6): Poly {
@@ -248,10 +260,14 @@ function makeCapsulePoly(x1: number, y1: number, x2: number, y2: number, r: numb
   return [ring];
 }
 
+function safeCmt(text: string): string {
+  return text.replace(/\(/g, "[").replace(/\)/g, "]").replace(/\s+/g, " ").trim();
+}
+
 function wrapProgram(title: string, desc: string, body: string[], m: MachineProfile): string {
   return [
-    `( ${title} )`,
-    `( ${desc} )`,
+    `( ${safeCmt(title)} )`,
+    `( ${safeCmt(desc)} )`,
     "",
     "G21 (Units = mm)",
     "G90 (Absolute coordinates mode)",
@@ -358,6 +374,35 @@ function generateCutoutGcode(plan: CoordinatePlan, cfg: JobConfig): string {
     for (let c = 1; c < cfg.panel.cols; c++) vDivs.push(xLeft + c * sw + (c - 0.5) * cfg.panel.gap_mm);
   }
 
+  const customByEdge: Record<string, number[]> = {};
+  for (const ct of cfg.cutout.custom_tabs) {
+    (customByEdge[ct.edge] ||= []).push(ct.position_mm);
+  }
+  const bottomTabs = (customByEdge["bottom"]?.length ? customByEdge["bottom"] : [xMid]).map((x) => [x, yBottom] as [number, number]);
+  const topTabs = (customByEdge["top"]?.length ? customByEdge["top"] : [xMid]).map((x) => [x, yTop] as [number, number]);
+  const leftTabs = (customByEdge["left"]?.length ? customByEdge["left"] : [yMid]).map((y) => [xLeft, y] as [number, number]);
+  const rightTabs = (customByEdge["right"]?.length ? customByEdge["right"] : [yMid]).map((y) => [xRight, y] as [number, number]);
+
+  const emitSeg = (x1: number, y1: number, x2: number, y2: number, z: number, tabs: [number, number][], lbl: string) => {
+    const horiz = Math.abs(y2 - y1) < 1e-6;
+    const dir = horiz ? (x2 >= x1 ? 1 : -1) : (y2 >= y1 ? 1 : -1);
+    const ordered = [...tabs].sort((a, b) => (horiz ? (a[0] - b[0]) * dir : (a[1] - b[1]) * dir));
+    for (const [tx, ty] of ordered) {
+      if (horiz) {
+        body.push(`G1 X${(tx - dir * (tabW / 2)).toFixed(4)} Y${y1.toFixed(4)} F${fxy.toFixed(1)}`);
+        if (z < tabZ) body.push(`G1 Z${tabZ.toFixed(4)} F${fz.toFixed(1)} (${lbl} Tab)`);
+        body.push(`G1 X${(tx + dir * (tabW / 2)).toFixed(4)} Y${y1.toFixed(4)} F${fxy.toFixed(1)}`);
+        if (z < tabZ) body.push(`G1 Z${z.toFixed(4)} F${fz.toFixed(1)}`);
+      } else {
+        body.push(`G1 X${x1.toFixed(4)} Y${(ty - dir * (tabW / 2)).toFixed(4)} F${fxy.toFixed(1)}`);
+        if (z < tabZ) body.push(`G1 Z${tabZ.toFixed(4)} F${fz.toFixed(1)} (${lbl} Tab)`);
+        body.push(`G1 X${x1.toFixed(4)} Y${(ty + dir * (tabW / 2)).toFixed(4)} F${fxy.toFixed(1)}`);
+        if (z < tabZ) body.push(`G1 Z${z.toFixed(4)} F${fz.toFixed(1)}`);
+      }
+    }
+    body.push(`G1 X${x2.toFixed(4)} Y${y2.toFixed(4)} F${fxy.toFixed(1)}`);
+  };
+
   for (let p = 1; p <= passes; p++) {
     const z = (finalZ / passes) * p;
     body.push(`(Block-name: Cutout_Pass_${p})`);
@@ -365,53 +410,22 @@ function generateCutoutGcode(plan: CoordinatePlan, cfg: JobConfig): string {
     body.push(`G0 X${xRight.toFixed(4)} Y${yBottom.toFixed(4)}`);
     body.push(`G1 Z${z.toFixed(4)} F${fz.toFixed(1)}`);
 
-    // Bottom edge with tab
-    body.push(`G1 X${(xMid + tabW / 2).toFixed(4)} Y${yBottom.toFixed(4)} F${fxy.toFixed(1)}`);
-    if (z < tabZ) body.push(`G1 Z${tabZ.toFixed(4)} F${fz.toFixed(1)} (Bottom Tab)`);
-    body.push(`G1 X${(xMid - tabW / 2).toFixed(4)} Y${yBottom.toFixed(4)} F${fxy.toFixed(1)}`);
-    if (z < tabZ) body.push(`G1 Z${z.toFixed(4)} F${fz.toFixed(1)}`);
-    body.push(`G1 X${xLeft.toFixed(4)} Y${yBottom.toFixed(4)} F${fxy.toFixed(1)}`);
-
-    // Left edge with tab
-    body.push(`G1 X${xLeft.toFixed(4)} Y${(yMid - tabW / 2).toFixed(4)} F${fxy.toFixed(1)}`);
-    if (z < tabZ) body.push(`G1 Z${tabZ.toFixed(4)} F${fz.toFixed(1)} (Left Tab)`);
-    body.push(`G1 X${xLeft.toFixed(4)} Y${(yMid + tabW / 2).toFixed(4)} F${fxy.toFixed(1)}`);
-    if (z < tabZ) body.push(`G1 Z${z.toFixed(4)} F${fz.toFixed(1)}`);
-    body.push(`G1 X${xLeft.toFixed(4)} Y${yTop.toFixed(4)} F${fxy.toFixed(1)}`);
-
-    // Top edge with tab
-    body.push(`G1 X${(xMid - tabW / 2).toFixed(4)} Y${yTop.toFixed(4)} F${fxy.toFixed(1)}`);
-    if (z < tabZ) body.push(`G1 Z${tabZ.toFixed(4)} F${fz.toFixed(1)} (Top Tab)`);
-    body.push(`G1 X${(xMid + tabW / 2).toFixed(4)} Y${yTop.toFixed(4)} F${fxy.toFixed(1)}`);
-    if (z < tabZ) body.push(`G1 Z${z.toFixed(4)} F${fz.toFixed(1)}`);
-    body.push(`G1 X${xRight.toFixed(4)} Y${yTop.toFixed(4)} F${fxy.toFixed(1)}`);
-
-    // Right edge with tab
-    body.push(`G1 X${xRight.toFixed(4)} Y${(yMid + tabW / 2).toFixed(4)} F${fxy.toFixed(1)}`);
-    if (z < tabZ) body.push(`G1 Z${tabZ.toFixed(4)} F${fz.toFixed(1)} (Right Tab)`);
-    body.push(`G1 X${xRight.toFixed(4)} Y${(yMid - tabW / 2).toFixed(4)} F${fxy.toFixed(1)}`);
-    if (z < tabZ) body.push(`G1 Z${z.toFixed(4)} F${fz.toFixed(1)}`);
-    body.push(`G1 X${xRight.toFixed(4)} Y${yBottom.toFixed(4)} F${fxy.toFixed(1)}`);
+    emitSeg(xRight, yBottom, xLeft, yBottom, z, bottomTabs, "Bottom");
+    emitSeg(xLeft, yBottom, xLeft, yTop, z, leftTabs, "Left");
+    emitSeg(xLeft, yTop, xRight, yTop, z, topTabs, "Top");
+    emitSeg(xRight, yTop, xRight, yBottom, z, rightTabs, "Right");
     body.push(`G0 Z${cfg.machine.safe_z_mm.toFixed(3)}`);
 
     for (const yd of hDivs) {
       body.push(`G0 X${(xRight - 4).toFixed(4)} Y${yd.toFixed(4)}`);
       body.push(`G1 Z${z.toFixed(4)} F${fz.toFixed(1)}`);
-      body.push(`G1 X${(xMid + tabW / 2).toFixed(4)} Y${yd.toFixed(4)} F${fxy.toFixed(1)}`);
-      if (z < tabZ) body.push(`G1 Z${tabZ.toFixed(4)} F${fz.toFixed(1)} (Div Tab)`);
-      body.push(`G1 X${(xMid - tabW / 2).toFixed(4)} Y${yd.toFixed(4)} F${fxy.toFixed(1)}`);
-      if (z < tabZ) body.push(`G1 Z${z.toFixed(4)} F${fz.toFixed(1)}`);
-      body.push(`G1 X${(xLeft + 4).toFixed(4)} Y${yd.toFixed(4)} F${fxy.toFixed(1)}`);
+      emitSeg(xRight - 4, yd, xLeft + 4, yd, z, [[xMid, yd]], "HDiv");
       body.push(`G0 Z${cfg.machine.safe_z_mm.toFixed(3)}`);
     }
     for (const xd of vDivs) {
       body.push(`G0 X${xd.toFixed(4)} Y${(yBottom + 4).toFixed(4)}`);
       body.push(`G1 Z${z.toFixed(4)} F${fz.toFixed(1)}`);
-      body.push(`G1 X${xd.toFixed(4)} Y${(yMid - tabW / 2).toFixed(4)} F${fxy.toFixed(1)}`);
-      if (z < tabZ) body.push(`G1 Z${tabZ.toFixed(4)} F${fz.toFixed(1)} (Div Tab)`);
-      body.push(`G1 X${xd.toFixed(4)} Y${(yMid + tabW / 2).toFixed(4)} F${fxy.toFixed(1)}`);
-      if (z < tabZ) body.push(`G1 Z${z.toFixed(4)} F${fz.toFixed(1)}`);
-      body.push(`G1 X${xd.toFixed(4)} Y${(yTop - 4).toFixed(4)} F${fxy.toFixed(1)}`);
+      emitSeg(xd, yBottom + 4, xd, yTop - 4, z, [[xd, yMid]], "VDiv");
       body.push(`G0 Z${cfg.machine.safe_z_mm.toFixed(3)}`);
     }
   }
@@ -471,6 +485,7 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
 
   const panelPads: RawPad[] = [];
   const panelTracks: RawTrack[] = [];
+  const panelVias: Array<{ x: number; y: number; size: number; drill: number; netName: string }> = [];
   for (let r = 0; r < cfg.panel.rows; r++) {
     for (let c = 0; c < cfg.panel.cols; c++) {
       const dx = c * stepX;
@@ -481,6 +496,9 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
       }
       for (const t of baseTracks) {
         panelTracks.push({ ...t, x1: t.x1 + dx, y1: t.y1 + dy, x2: t.x2 + dx, y2: t.y2 + dy });
+      }
+      for (const v of src.vias) {
+        panelVias.push({ ...v, x: v.x + dx, y: v.y + dy });
       }
     }
   }
@@ -524,11 +542,19 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
       const onLayer = p.padType === "thru_hole" || p.layers.some((l) => l === layerName || l === "*.Cu");
       if (!onLayer) continue;
       const [cx, cy] = mapPoint(p.absX, p.absY, face);
-      if (p.shape === "rect") {
-        addPoly(p.netName, makeRectPoly(cx, cy, p.sizeX + toolR * 2, p.sizeY + toolR * 2));
+      const effAngle = face === "face1" ? -p.angleDeg : p.angleDeg;
+      if (p.shape === "rect" || p.shape === "roundrect") {
+        addPoly(p.netName, makeRectPoly(cx, cy, p.sizeX + toolR * 2, p.sizeY + toolR * 2, effAngle));
+      } else if (p.shape === "oval") {
+        addPoly(p.netName, makeOvalPoly(cx, cy, p.sizeX + toolR * 2, p.sizeY + toolR * 2, effAngle));
       } else {
         addPoly(p.netName, makeCirclePoly(cx, cy, Math.max(p.sizeX, p.sizeY) / 2 + toolR));
       }
+    }
+
+    for (const v of panelVias) {
+      const [cx, cy] = mapPoint(v.x, v.y, face);
+      addPoly(v.netName, makeCirclePoly(cx, cy, v.size / 2 + toolR));
     }
 
     for (const t of panelTracks) {
@@ -603,6 +629,18 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
     drillGroups.set(dk, list);
   }
 
+  for (const v of panelVias) {
+    if (v.drill <= 0) continue;
+    const pt1 = mapPoint(v.x, v.y, "face1");
+    const pt2 = mapPoint(v.x, v.y, "face2");
+    drillPtsF1.push(pt1);
+    drillPtsF2.push(pt2);
+    const dk = `${v.drill.toFixed(2)}mm`;
+    const list = drillGroups.get(dk) || [];
+    list.push(pt1);
+    drillGroups.set(dk, list);
+  }
+
   const emitDrills = (pts: [number, number][], title: string, desc: string) => {
     const body: string[] = [];
     for (const [x, y] of pts) {
@@ -634,6 +672,33 @@ export function generateBrowserProject(proj: BrowserProject, cfg: JobConfig): Ge
       best = drillPtsF1.reduce((a, b) => (Math.hypot(b[0] - tx, b[1] - ty) < Math.hypot(a[0] - tx, a[1] - ty) ? b : a), best);
     }
     files["Drills_Staged_Phases/Stage_00_SINGLE_TEST_HOLE_Verify_Alignment.nc"] = emitDrills([best], "Stage_00_SINGLE_TEST_HOLE.nc", `Visual alignment check at (${best[0]}, ${best[1]})`);
+  }
+
+  if (cfg.staging.generate_staged_milling && face1Blocks.length > 0) {
+    const [bx0, by0, bx1, by1] = plan.work_bbox;
+    const bSpan = Math.max(bx1 - bx0, by1 - by0, 1);
+    const bxMid = (bx0 + bx1) / 2;
+    const byMid = (by0 + by1) / 2;
+    const phaseMap: Record<string, PreviewBlock[]> = {
+      "Face1_Milling_Staged_Phases/Phase_01_Center_ICs_And_Fine_Pads.nc": [],
+      "Face1_Milling_Staged_Phases/Phase_02_Right_Side_And_Terminals.nc": [],
+      "Face1_Milling_Staged_Phases/Phase_03_Left_Side_And_Peripherals.nc": [],
+      "Face1_Milling_Staged_Phases/Phase_04_Main_Perimeter_And_Power_Buses.nc": [],
+    };
+    for (const b of face1Blocks) {
+      const span = Math.max(b.bbox[2] - b.bbox[0], b.bbox[3] - b.bbox[1]);
+      const cx = (b.bbox[0] + b.bbox[2]) / 2;
+      const cy = (b.bbox[1] + b.bbox[3]) / 2;
+      if (span > bSpan * 0.42) phaseMap["Face1_Milling_Staged_Phases/Phase_04_Main_Perimeter_And_Power_Buses.nc"].push(b);
+      else if (Math.abs(cx - bxMid) < (bx1 - bx0) * 0.28 && Math.abs(cy - byMid) < (by1 - by0) * 0.3) phaseMap["Face1_Milling_Staged_Phases/Phase_01_Center_ICs_And_Fine_Pads.nc"].push(b);
+      else if (cx >= bxMid) phaseMap["Face1_Milling_Staged_Phases/Phase_02_Right_Side_And_Terminals.nc"].push(b);
+      else phaseMap["Face1_Milling_Staged_Phases/Phase_03_Left_Side_And_Peripherals.nc"].push(b);
+    }
+    for (const [pname, pblocks] of Object.entries(phaseMap)) {
+      if (pblocks.length > 0) {
+        files[pname] = blocksToGcode(pblocks, cfg, cfg.milling.z_work_mm, pname, `Staged Milling Phase [${pblocks.length} contours]`);
+      }
+    }
   }
 
   if (cfg.cutout.enabled) {

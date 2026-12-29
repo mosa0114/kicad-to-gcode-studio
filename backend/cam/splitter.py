@@ -17,10 +17,15 @@ class MillingBlock(BaseModel):
     lines: list[str]
 
 
+def _safe_cmt(text: str) -> str:
+    """Strip any inner parentheses so GRBL 1.1 / Candle never sees nested comments."""
+    return re.sub(r"\s+", " ", text.replace("(", "[").replace(")", "]")).strip()
+
+
 def _wrap_program(title: str, desc: str, body_lines: list[str], machine: MachineProfile) -> str:
     header = [
-        f"( {title} )\n",
-        f"( {desc} )\n\n",
+        f"( {_safe_cmt(title)} )\n",
+        f"( {_safe_cmt(desc)} )\n\n",
         "G21 (Units = mm)\n",
         "G90 (Absolute coordinates mode)\n",
         "G94 (Feedrate mm/min)\n",
@@ -206,11 +211,20 @@ def build_staged_milling_phases(blocks: list[MillingBlock], machine: MachineProf
 def _parse_drill_tools(drill_gcode: str) -> list[tuple[int, str, list[list[str]]]]:
     """Parse a unified drill file into [(tool_num, dia_label, [hole_block_lines, ...])]."""
     tool_diameters: dict[int, str] = {}
-    # Extract diameter annotations from header comments or T-lines like T1 (0.90mm) or ( T1 ... 0.90 )
+    # Match both explicit mm (T1 0.90mm) and pcb2gcode tool comments like ( MSG, Change tool bit to drill size 0.90000mm ) or ( T1 0.9000 )
+    last_t_for_msg: int | None = None
     for line in drill_gcode.splitlines():
-        m = re.search(r"T(\d+)\s*[^\d\n]*?(\d+\.\d+)\s*mm", line, re.IGNORECASE)
+        m = re.search(r"T(\d+)\s*[^\d\n]*?(\d+(?:\.\d+)?)\s*mm\b", line, re.IGNORECASE)
         if m:
-            tool_diameters[int(m.group(1))] = f"{float(m.group(2)):.2f}mm"
+            dia_val = float(m.group(2))
+            if 0.1 <= dia_val <= 10.0:
+                tool_diameters[int(m.group(1))] = f"{dia_val:.2f}mm"
+        mt_only = re.match(r"^\s*T(\d+)\b", line)
+        if mt_only:
+            last_t_for_msg = int(mt_only.group(1))
+        m_msg = re.search(r"drill\s+size\s+(\d+(?:\.\d+)?)\s*mm", line, re.IGNORECASE)
+        if m_msg and last_t_for_msg is not None:
+            tool_diameters[last_t_for_msg] = f"{float(m_msg.group(1)):.2f}mm"
 
     sections: dict[int, list[list[str]]] = {}
     cur_t: int | None = None

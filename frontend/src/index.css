@@ -148,6 +148,12 @@ select {
   width: 100%;
 }
 
+input[type="number"] {
+  direction: ltr;
+  text-align: left;
+  font-family: monospace;
+}
+
 .btn {
   border: 1px solid #334155;
   background: #1e293b;

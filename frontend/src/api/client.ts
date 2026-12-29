@@ -11,23 +11,34 @@ import {
 import { webSerialGrbl, WebSerialGrblController } from "../engine/webSerialGrbl";
 
 let _backendAvailable: boolean | null = null;
+let _detectPromise: Promise<"local_server" | "browser_standalone"> | null = null;
 const _browserProjects = new Map<string, BrowserProject>();
 
 export async function detectRuntimeMode(): Promise<"local_server" | "browser_standalone"> {
   if (_backendAvailable !== null) {
     return _backendAvailable ? "local_server" : "browser_standalone";
   }
-  try {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 900);
-    const res = await fetch("/api/health", { signal: ctrl.signal });
-    clearTimeout(t);
-    const ct = res.headers.get("content-type") || "";
-    _backendAvailable = res.ok && ct.includes("application/json");
-  } catch {
-    _backendAvailable = false;
-  }
-  return _backendAvailable ? "local_server" : "browser_standalone";
+  if (_detectPromise) return _detectPromise;
+
+  _detectPromise = (async () => {
+    // On static hosts (GitHub Pages), skip /api/health probe so DevTools has ZERO 404 errors
+    if (typeof window !== "undefined" && (window.location.hostname.endsWith("github.io") || window.location.protocol === "file:")) {
+      _backendAvailable = false;
+      return "browser_standalone";
+    }
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 900);
+      const res = await fetch("/api/health", { signal: ctrl.signal });
+      clearTimeout(t);
+      const ct = res.headers.get("content-type") || "";
+      _backendAvailable = res.ok && ct.includes("application/json");
+    } catch {
+      _backendAvailable = false;
+    }
+    return _backendAvailable ? "local_server" : "browser_standalone";
+  })();
+  return _detectPromise;
 }
 
 export function isLocalServerMode(): boolean {

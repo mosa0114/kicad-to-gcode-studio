@@ -55,10 +55,14 @@ def sanitize_grbl_gcode(
         s = raw.strip()
         if not s:
             continue
-        # Strip GRBL unsupported/dangerous commands
+        # Strip GRBL unsupported/dangerous commands (keep T-number from "T1 M6" for drills!)
         if re.match(r"^\s*G0*4\s+P0(\.0*)?\b", s):
             continue
         if re.search(r"\bM0*6\b", s):
+            if is_drill:
+                mt = re.match(r"^\s*(T\d+)\b", s)
+                if mt:
+                    out.append(f"{mt.group(1)}\n")
             continue
         if re.match(r"^\s*(G21|G90|G94|G5[4-9]|M2|M30)\b", s):
             continue

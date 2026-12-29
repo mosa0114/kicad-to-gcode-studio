@@ -171,6 +171,7 @@ export default function App() {
           projectId={projectId}
           preflight={result?.preflight ?? null}
           loading={loading}
+          isLocalServer={runtimeMode === "local_server"}
           onDownloadZip={() => {
             if (projectId) downloadProjectZip(projectId).catch((e) => notify(e.message));
           }}
@@ -684,14 +685,14 @@ export default function App() {
           <div className="card">
             <div className="card-title"><span>ملخص اللوحة والإحداثيات</span></div>
             {board && result ? (
-              <div style={{ fontSize: 11, display: "flex", flexDirection: "column", gap: 4, fontFamily: "monospace" }}>
-                <div>الملف: <b>{board.file_name}</b></div>
-                <div>الأبعاد: {board.width_mm.toFixed(2)} × {board.height_mm.toFixed(2)} mm</div>
-                <div>محور القلب: X = {result.plan.flip_axis_x.toFixed(2)} mm</div>
-                <div>خط المنتصف: Y = {result.plan.centerline_y.toFixed(2)} mm</div>
-                <div>حدود X: [{result.plan.work_bbox[0].toFixed(2)}, {result.plan.work_bbox[2].toFixed(2)}]</div>
-                <div>حدود Y: [{result.plan.work_bbox[1].toFixed(2)}, {result.plan.work_bbox[3].toFixed(2)}]</div>
-                <div>الثقوب: {result.preview.drill_points_face1.length} ثقب</div>
+              <div dir="ltr" style={{ fontSize: 11, display: "flex", flexDirection: "column", gap: 4, fontFamily: "monospace", textAlign: "left" }}>
+                <div>File: <b>{board.file_name}</b></div>
+                <div>Size: {board.width_mm.toFixed(2)} x {board.height_mm.toFixed(2)} mm</div>
+                <div>Flip Axis: X = {result.plan.flip_axis_x.toFixed(2)} mm</div>
+                <div>Centerline: Y = {result.plan.centerline_y.toFixed(2)} mm</div>
+                <div>X Bounds: [{result.plan.work_bbox[0].toFixed(2)}, {result.plan.work_bbox[2].toFixed(2)}]</div>
+                <div>Y Bounds: [{result.plan.work_bbox[1].toFixed(2)}, {result.plan.work_bbox[3].toFixed(2)}]</div>
+                <div>Drills: {result.preview.drill_points_face1.length} holes</div>
               </div>
             ) : (
               <div style={{ fontSize: 11, color: "#64748b" }}>لم يتم تحميل لوحة بعد.</div>
@@ -711,7 +712,7 @@ export default function App() {
 
           <div className="card" style={{ flex: 1 }}>
             <div className="card-title"><span>الملفات الجاهزة ({result?.generated_files.length ?? 0})</span></div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, fontFamily: "monospace" }}>
+            <div dir="ltr" style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, fontFamily: "monospace", textAlign: "left" }}>
               {(result?.generated_files ?? []).map((fname) => (
                 <div
                   key={fname}

@@ -145,7 +145,8 @@ export const CamCanvas: React.FC<CamCanvasProps> = ({
         ctx.fill();
         ctx.fillStyle = "#fca5a5";
         ctx.font = "10px monospace";
-        ctx.fillText(label, px - 22, py - 8);
+        const labelX = label.startsWith("West") ? px + 8 : px - 68;
+        ctx.fillText(label, labelX, py - 10);
       }
 
       // 4. Cutout Outline + Panel Dividing Slots + Tabs

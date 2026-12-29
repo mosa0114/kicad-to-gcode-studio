@@ -64,3 +64,8 @@ def test_split_drills_by_size_and_stage0_test_hole():
     stage0 = [v for k, v in staged.items() if "Stage_00" in k][0]
     assert "X-152.5400" in stage0
     assert "X-150.0000" not in stage0
+
+    # Strict GRBL safety: zero nested parentheses in any generated drill file!
+    for content in list(by_size.values()) + list(staged.values()):
+        for line in content.splitlines():
+            assert line.count("(") <= 1 and line.count(")") <= 1, f"Nested parens: {line}"

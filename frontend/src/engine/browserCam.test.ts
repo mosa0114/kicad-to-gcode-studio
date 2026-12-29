@@ -17,6 +17,29 @@ describe("Standalone Browser CAM Engine (GitHub Pages mode)", () => {
     expect(res.generated_files).toContain("00_Fixing_2_Screws_Centerline_3.175mm.nc");
     expect(res.generated_files).toContain("01_Face1_Bottom_Copper_Isolation.nc");
     expect(res.generated_files).toContain("Drills_Staged_Phases/Stage_00_SINGLE_TEST_HOLE_Verify_Alignment.nc");
+    expect(res.generated_files.some((f) => f.startsWith("Face1_Milling_Staged_Phases/"))).toBe(true);
+
+    // Strict GRBL safety audit: ZERO nested parentheses, ZERO M6, ZERO NaN across EVERY .nc file!
+    for (const [fname, content] of Object.entries(proj.files)) {
+      if (!fname.endsWith(".nc")) continue;
+      expect(content).not.toMatch(/\bM0*6\b/);
+      expect(content).not.toContain("NaN");
+      for (const line of content.split("\n")) {
+        const opens = (line.match(/\(/g) || []).length;
+        const closes = (line.match(/\)/g) || []).length;
+        expect(opens, `Nested '(' in ${fname}: ${line}`).toBeLessThanOrEqual(1);
+        expect(closes, `Nested ')' in ${fname}: ${line}`).toBeLessThanOrEqual(1);
+      }
+    }
+
+    // Verify custom tabs emit cleanly into 04_Board_Cutout
+    const cfgWithTabs = {
+      ...cfg,
+      cutout: { ...cfg.cutout, custom_tabs: [{ edge: "bottom" as const, position_mm: -130.0, width_mm: 4.0 }] },
+    };
+    generateBrowserProject(proj, cfgWithTabs);
+    expect(proj.files["04_Board_Cutout_2mm_EndMill.nc"]).toContain("X-128.0000");
+    expect(proj.files["04_Board_Cutout_2mm_EndMill.nc"]).toContain("X-132.0000");
 
     const repair = exportBrowserSubset(proj, {
       mode: "selected",
