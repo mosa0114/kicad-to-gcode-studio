@@ -466,6 +466,10 @@ export default function App() {
       setInspectFile(null);
       setReportHtml(null);
       setSimPlaying(false);
+      setClipboardBlocks([]);
+      setBoardCopied(false);
+      setPasteGhost(null);
+      setCanvasMode("select_block");
       await runGenerate(res.project_id, res.config);
       notify(`تم فتح ${file.name}`);
     } catch (e: any) {
@@ -1660,7 +1664,7 @@ export default function App() {
                       <span className="dock-sep" />
                       {canvasMode === "eraser_brush" && (
                         <>
-                          <span style={{ fontSize: 11.5 }}>{ar ? "اسحب فوق أي مسار/بادة/منطقة لمسحها · حجم الفرشاة:" : "Sweep over items to erase · Size:"}</span>
+                          <span style={{ fontSize: 11.5, whiteSpace: "nowrap" }}>{ar ? "الفرشاة:" : "Brush:"}</span>
                           {[2, 4, 8].map((sz) => (
                             <button key={sz} className={`btn btn-sm ${eraserRadiusMm === sz ? "btn-active" : ""}`} style={{ padding: "2px 7px" }} onClick={() => setEraserRadiusMm(sz)}>
                               {sz}mm
